@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { PublisherStore } from './store.ts';
+import { LedgerStore } from './ledger.ts';
 import { createPublisherServer } from './server.ts';
 import { parseArgs, writeJsonAtomic } from '../shared/util.ts';
 
@@ -11,14 +12,15 @@ async function main(): Promise<void> {
 
   mkdirSync(dataDir, { recursive: true });
   const store = new PublisherStore(dataDir);
-  const handle = createPublisherServer(store);
+  const ledger = new LedgerStore(dataDir);
+  const handle = createPublisherServer(store, ledger);
   const server = await handle.start(port);
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : port;
   if (portFile) await writeJsonAtomic(portFile, { port: actualPort });
 
   console.log(`[publisher] control plane listening on http://127.0.0.1:${actualPort}`);
-  console.log(`[publisher] state dir=${dataDir} bootCount=${store.state.bootCount} releases=${store.state.releases.length}`);
+  console.log(`[publisher] state dir=${dataDir} bootCount=${store.state.bootCount} releases=${store.state.releases.length} ledgerRecords=${ledger.stats().recordsArchived}`);
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {
@@ -26,6 +28,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     console.log(`[publisher] received ${signal}, persisting state and exiting...`);
     store.save();
+    ledger.save();
     server.close(() => process.exit(0));
     server.closeAllConnections?.();
     setTimeout(() => process.exit(0), 2_000).unref();

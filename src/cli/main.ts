@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import type { InvalidationRecord, ProxyRegistryEntry, ReleaseRecord } from '../shared/types.ts';
+import type { InvalidationRecord, LedgerRecord, LedgerGap, ProxyRegistryEntry, ReleaseRecord } from '../shared/types.ts';
 import { httpJson, parseArgs } from '../shared/util.ts';
 
 const DEFAULT_PUBLISHER = 'http://127.0.0.1:8787';
@@ -156,6 +156,34 @@ async function cmdProxies(args: Record<string, string | boolean>): Promise<void>
   }
 }
 
+async function cmdReads(args: Record<string, string | boolean>): Promise<void> {
+  const publisher = arg(args, 'publisher', DEFAULT_PUBLISHER);
+  const proxyId = arg(args, 'proxy');
+  const limit = Number(typeof args.limit === 'string' ? args.limit : '50') || 50;
+  const { status, data } = await httpJson<{
+    proxyId: string;
+    total: number;
+    reads: LedgerRecord[];
+    gaps: LedgerGap[];
+  }>('GET', `${publisher}/admin/reads?proxyId=${encodeURIComponent(proxyId)}&limit=${limit}`);
+  if (status >= 400) throw new Error(JSON.stringify(data));
+  console.log(`代理 ${data.proxyId} 读取台账（发布器持久化，共 ${data.total} 条，显示最近 ${data.reads.length} 条）:`);
+  for (const r of data.reads) {
+    console.log(
+      `  #${String(r.seq).padStart(5)} ${new Date(r.atMs ?? Date.parse(r.at)).toISOString()} ` +
+      `${r.cache.padEnd(8)} ${(r.assetId ?? '-').padEnd(14)} rev=${String(r.revision ?? '-').padStart(3)} ` +
+      `${r.path.padEnd(18)} cfg=${short(r.configVersion, 34)}${r.targetVersion ? ` target=${r.targetVersion}` : ''}`,
+    );
+  }
+  if (data.gaps.length > 0) {
+    console.log('  溢出丢失区间（代理磁盘 300 条上限挤出，已随同步上报）:');
+    for (const g of data.gaps) {
+      console.log(`    gap seq=${g.firstSeq}..${g.lastSeq} lost=${g.lostCount} reason=${g.reason} at=${new Date(g.at).toISOString()}`);
+    }
+  }
+  if (data.reads.length === 0 && data.gaps.length === 0) console.log('  （暂无台账记录）');
+}
+
 function usage(): void {
   console.log(`
 素材缓存发布系统 CLI
@@ -172,6 +200,7 @@ function usage(): void {
   npm run cli -- invalidate --asset <assetId> [--reason <文本>] [--publisher <url>]
   npm run cli -- invalidations [--publisher <url>]
   npm run cli -- proxies [--publisher <url>]
+  npm run cli -- reads --proxy <proxyId> [--limit <N>] [--publisher <url>]
 
 默认地址: publisher=${DEFAULT_PUBLISHER}  upstream=${DEFAULT_UPSTREAM}
 `);
@@ -192,6 +221,7 @@ async function main(): Promise<void> {
     case 'invalidate': await cmdInvalidate(args); break;
     case 'invalidations': await cmdInvalidations(args); break;
     case 'proxies': await cmdProxies(args); break;
+    case 'reads': await cmdReads(args); break;
     case 'help': case '--help': case '-h': usage(); break;
     default:
       usage();

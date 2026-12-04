@@ -5,9 +5,10 @@
 - **模拟上游**：自带素材库，支持更新内容、版本号递增、按素材设置延迟响应；
 - **发布器（控制面）**：维护发布单与批次状态机，持久化全部状态，重启后接手未完成的发布/回退；
 - **本地素材缓存代理（数据面）**：可独立启停的 HTTP 代理，磁盘缓存跨重启保留，按路径配置决定素材指向与 TTL；
-- **维护者 CLI**：指定批次、查看各代理实际生效版本、暂停/继续/回退、按素材确认缓存失效、更新上游。
+- **读取台账汇聚**：每个代理把每条读取（接入配置版本、素材修订、HIT/MISS/STALE/NO_ROUTE/ERROR）写入本地持久化 spool，并通过 HTTP 幂等上报发布器归档；代理离线、发布器重启后仍可按代理查询；发布器停机时代理继续服务，磁盘只留最近 300 条未确认记录，溢出区间以 gap 标记补报；回执丢失重传按稳定 id 只归档一次；
+- **维护者 CLI**：指定批次、查看各代理实际生效版本、暂停/继续/回退、按素材确认缓存失效、更新上游、按代理查询持久化读取台账。
 
-测试用真实子进程拉起整套拓扑（上游 + 发布器 + 3 个代理），`npm test` 一条命令约 **18 秒**跑完 **193** 项断言，覆盖分批切版、批次闸门、暂停收尾、部分回退、发布器/代理故障接手、缓存失效边界、重启缓存续用、在途请求与切换隔离、TTL 等。
+测试用真实子进程拉起整套拓扑（上游 + 发布器 + 3 个代理），`npm test` 一条命令约 **23 秒**跑完 **287** 项断言，覆盖分批切版、批次闸门、暂停收尾、部分回退、发布器/代理故障接手、缓存失效边界、重启缓存续用、在途请求与切换隔离、TTL、**读取台账断线溢出 / 重启补报 / 回执去重 / 跨切版慢请求归属**等。
 
 ---
 
@@ -19,15 +20,18 @@
                                   ▼
                     ┌──────────────────────────┐
                     │   发布器 publisher :8787  │  发布单/批次状态机 + 失效边界(epoch)
-                    │   状态持久化 state.json    │  （每次变更同步原子落盘）
+                    │  state.json /            │  （每次变更同步原子落盘）
+                    │  read-ledger.json 台账    │  （读取台账幂等归档 + 溢出 gap）
                     └───────────┬──────────────┘
               心跳上报实际生效版本/缓存 ◄───────┐  每个代理每 poll-ms 拉取一次命令
                                 │  下发 apply / rollback / 失效记录
+              读取台账批次 POST /control/reads ──►  （带稳定 id/seq；ack 后清理本地 spool）
         ┌───────────────────────┼───────────────────────┐
         ▼                       ▼                       ▼
  ┌─────────────┐         ┌─────────────┐         ┌─────────────┐
  │ proxy-1:9201│         │ proxy-2:9202│         │ proxy-3:9203│  可独立 kill/重启
  │ 磁盘缓存     │         │ 磁盘缓存     │         │ 磁盘缓存     │
+ │ ledger-spool│         │ ledger-spool│         │ ledger-spool│  未确认台账≤300 条
  └──────┬──────┘         └──────┬──────┘         └──────┬──────┘
         │  MISS 时回源（单飞合并） │                        │
         └───────────────────────┼────────────────────────┘
@@ -46,6 +50,7 @@
 - **缓存按素材组织**：多个路径指向同一素材时共享同一份磁盘缓存；同一路径在不同版本可指向不同素材。
 - **失效边界（epoch 栅栏）**：维护者按素材确认失效，发布器持久化单调递增 epoch；代理对账到新边界立即删除该素材旧缓存并推进水位。代理停机期间确认的边界不会丢，代理重启后的**首次对账先落实边界、再开始接流量**。
 - **每次读取可分辨**：响应头 `X-Cache-Status: HIT|MISS|STALE|NONE|ERROR`、`X-Cache-Asset`、`X-Cache-Revision`、`X-Cache-Age-Seconds`、`X-Config-Version`；代理还有 `/__proxy/reads` 台账与 `/__proxy/status` 观测端点，并在 stdout 打印每请求一行。
+- **读取台账汇聚与断线补报**：每条读取在请求完成时即分配代理内单调 `seq` 与稳定幂等键 `id=${proxyId}#${seq}`，写入代理磁盘 `ledger-spool.json`（只保留最近 **300** 条**未确认**记录；超限淘汰最旧记录并合并成连续的 `gap` 区间）。代理用事件防抖 + 250ms 兜底循环把整批记录/gap `POST /control/reads`；发布器在 `read-ledger.json` 中按 id 幂等归档（重传只归档一次），确认后代理才删除本次发出的内容。发布器停机时代理照常服务、记录积压在磁盘；恢复（或任一进程重启）后自动补报尚存记录与 gap，发布器重启则从台账文件恢复。追平且无新请求时上传循环不产生任何明细 HTTP。每条台账都携带**接入时刻**的 `configVersion/targetVersion` 快照，因此切版后才完成的慢请求仍归原接入版本。
 
 ---
 
@@ -91,8 +96,8 @@ npm run typecheck
 │   ├── shared/types.ts    # 领域模型与控制协议
 │   ├── shared/util.ts      # 路由匹配、原子落盘、HTTP/等待工具
 │   ├── upstream/            # 模拟上游（upstream.ts + main.ts）
-│   ├── publisher/          # 发布器（engine 状态机 / store 持久化 / server / main）
-│   ├── proxy/              # 代理（runtime 请求与对账 / cache 磁盘缓存 / main）
+│   ├── publisher/          # 发布器（engine 状态机 / store / ledger 台账存储 / server / main）
+│   ├── proxy/              # 代理（runtime 请求与对账 / cache 磁盘缓存 / ledger-spool 未确认台账 / main）
 │   └── cli/main.ts        # 维护者命令行
 └── test/
     ├── run-all.ts          # 测试总入口（npm test）
@@ -101,7 +106,8 @@ npm run typecheck
     └── suites/
         ├── batch-rollout.ts    # 分批/闸门/暂停继续/回退/可见性/延迟/CLI
         ├── takeover.ts          # 发布器重启接手发布与回退、代理重启续用
-        └── invalidation.ts      # 失效边界/停机失效/重启遵守/发布回退兼容/TTL/在途隔离
+        ├── invalidation.ts      # 失效边界/停机失效/重启遵守/发布回退兼容/TTL/在途隔离
+        └── ledger.ts           # 台账上报持久化/断线溢出 300/gap/重启补报/回执去重/跨切版慢请求
 ```
 
 ---
@@ -284,6 +290,26 @@ curl -i http://127.0.0.1:9201/banner        # 随后 HIT 新副本
 4. 之后继续发布、回退、代理重启都不会越过该边界：回退只是恢复路由配置，缓存仍按素材与 TTL/失效水位判定；只要新副本在 TTL 内且未被新的失效边界清除，跨重启、跨路径复用都继续 HIT。
 5. 未确认失效的素材，其缓存按当前路由 TTL 正常过期（TTL 到期才重新回源）。
 
+### 6.7 查询各代理的读取台账（接入版本 / 素材修订 / 命中或回源）
+
+代理把每条读取幂等上报到发布器并持久化在发布器数据目录的 `read-ledger.json`；代理离线或发布器重启后都可按代理查询：
+
+```bash
+# CLI：最近 50 条（最新在前），并列出该代理的溢出丢失区间
+npm run cli -- reads --proxy p1 --limit 50
+npm run cli -- reads --proxy p2 --limit 300 --publisher http://127.0.0.1:8787
+
+# HTTP API
+curl -s 'http://127.0.0.1:8787/admin/reads?proxyId=p1&limit=100' | jq .
+curl -s 'http://127.0.0.1:8787/admin/ledger?proxyId=p2' | jq .        # 含 summary 与 missingRanges
+curl -s  http://127.0.0.1:8787/admin/ledger/stats | jq .              # 全局/每代理上报与去重计数
+# 代理侧观测持久化 spool（未确认条数、gap、待传序号）
+curl -s http://127.0.0.1:9201/__proxy/ledger | jq .
+curl -s 'http://127.0.0.1:9201/__proxy/status' | jq '.ledger'
+```
+
+每条台账记录包含：`seq`/`id`（`${proxyId}#${seq}` 稳定幂等键）、`path`、`assetId`、`revision`（素材修订）、`cache`（`HIT/MISS/STALE/NO_ROUTE/ERROR`）、`configVersion` 与 `targetVersion`（**请求接入时**的配置快照；切版后才完成的慢请求仍记原版本）、`at`/`atMs`/`durationMs` 等。响应中的 `gaps`（或 `lostRanges`）描述代理磁盘 300 条上限挤出的序号区间——发布器停机超过 300 条未确认读取时，幸存记录与 gap 在恢复同步后都可查询。
+
 ---
 
 ## 7. 故障与重启行为
@@ -292,8 +318,11 @@ curl -i http://127.0.0.1:9201/banner        # 随后 HIT 新副本
 | --- | --- |
 | 发布器重启 | `publisher-state.json` 恢复全部发布单、代理状态、失效记录与 `bootCount`；代理心跳重建登记表；状态机以代理上报的实际版本为准继续推进未完成的发布/回退，命令可安全重发 |
 | 代理停机 | 发布批次会等待该代理（闸门不跳过）；失效确认不受影响；代理重启后从 `applied-config.json` 与磁盘缓存恢复，先对账再接流量 |
-| 代理与发布器短暂断连 | 代理继续用内存/磁盘当前配置与缓存服务请求；心跳重试，恢复后自动对账 |
-| 回源超时/上游故障 | 有旧副本时返回 `X-Cache-Status: STALE`；否则 502 并计入 `stats.errors` |
+| 代理与发布器短暂断连 | 代理继续用内存/磁盘当前配置与缓存服务请求；心跳重试，恢复后自动对账；**读取台账同样留在磁盘 spool 并自动补报** |
+| 发布器长时间停机、台账积压超过 300 条 | 代理不停服务；磁盘 spool 只保留最近 300 条**未确认**记录，更旧的被挤出并合并为 `gap` 序号区间；发布器恢复（或代理/发布器任一重启）后，300 条幸存记录与 gap 一起补报，发布器可按代理查到明细与丢失区间 |
+| 台账回执丢失 / 批次重传 | 代理未收到 200 就保留整批并重传；发布器按稳定记录 id 幂等归档，同一记录只入库一次（`duplicates` 计数可观测） |
+| 台账已追平且无新请求 | 代理上传循环不发送任何明细 HTTP（仅 250ms 空轮询判断）；`/admin/ledger/stats` 的 `ingestRequests` 不再增长 |
+| 回源超时/上游故障 | 有旧副本时返回 `X-Cache-Status: STALE`；否则 502 并计入 `stats.errors`；该次读取同样进台账（`STALE`/`ERROR`） |
 
 测试 `test/suites/takeover.ts` 专门验证：发布卡在第二批代理启用窗口时杀掉发布器并同端口同数据目录重启，发布最终完成；回退途中杀发布器，重启后回退继续到 `rolled_back`；代理重启后配置版本与缓存 `fetchedAt` 保持、首个请求 HIT。
 
@@ -307,11 +336,12 @@ npm test
 
 - 不依赖外部测试框架，自定义断言器输出每条 `✓/✗`；任何未捕获异常会打印堆栈与全部服务日志尾部。
 - 每轮在 `/tmp/mc-cache-e2e-*` 下新建运行目录（端口动态分配、数据/缓存/日志隔离），结束后自动停止所有子进程（数据目录保留在临时目录供排查）。
-- 三组场景：
+- 四组场景：
   1. **分批切版**（85 项）：批次闸门的确定性窗口、`MISS/HIT` 与台账、多路径共享缓存、上游延迟、暂停收尾与边界暂停、继续、R3 部分回退与逐代理基线、CLI 冒烟；
   2. **故障接手**（39 项）：发布器重启接手发布、停机期间代理继续服务、`bootCount`、回退途中重启接手、代理重启配置/缓存续用与重新上线；
-  3. **缓存失效**（69 项）：停机代理期间确认失效、停机代理重启遵守边界、运行代理追平、边界后强制回源、重启后有效期内 HIT、R5 切换与回退不破坏边界、二次失效、TTL=1s 的 `MISS→HIT→MISS` 台账、在途慢回源与配置切换隔离。
-- 连续多轮运行稳定，单轮墙钟约 18 秒（预算 80 秒，运行器末尾做预算断言）。
+  3. **缓存失效**（69 项）：停机代理期间确认失效、停机代理重启遵守边界、运行代理追平、边界后强制回源、重启后有效期内 HIT、R5 切换与回退不破坏边界、二次失效、TTL=1s 的 `MISS→HIT→MISS` 台账、在途慢回源与配置切换隔离；
+  4. **读取台账**（94 项）：跨切版慢请求在**发布器台账**中仍归原接入版本（精确版本键比对）、MISS/HIT/revision/代理字段查询、代理离线与发布器重启后查询、代理同目录重启恢复 spool、同一批次重传与故障注入丢回执下的端到端重传去重（只归档一次）、发布器停机期间 360 请求全服务且磁盘 spool 精确收敛到 300、60 条溢出形成 gap 区间、代理重启后补报、恢复同步后明细与 gap 在发布器可查、发布器再次重启持久化、追平后无新请求不再上传（ingest 计数不变）、CLI `reads` 冒烟。
+- 连续多轮运行稳定，单轮墙钟约 22–24 秒（预算 80 秒，运行器末尾做预算断言）。
 
 ---
 
@@ -322,13 +352,17 @@ npm test
 | 方法路径 | 角色 | 说明 |
 | --- | --- | --- |
 | `POST /control/heartbeat` | 代理 | 上报实际配置/缓存/统计，返回命令与失效列表 |
+| `POST /control/reads`（别名 `/control/read-ledger`、`POST /admin/reads`） | 代理 | 上报读取台账批次 `{proxyId, records[], gaps[]}`；按记录 id 幂等归档，返回 `ReadLedgerAck` |
+| `GET  /admin/reads?proxyId=…&limit=N&order=desc`（或 `/admin/reads/:proxyId`） | 维护者 | 按代理查询持久化台账（含接入版本/修订/命中回源）与 `gaps` 溢出区间 |
+| `GET  /admin/ledger?proxyId=…` / `GET /admin/ledger/stats` / `GET /admin/ledger/:proxyId/reads` | 维护者 | 台账摘要（序号区间、missingRanges）/ 全局与每代理上报去重计数 |
 | `GET  /healthz` | 全部 | 健康检查 |
 | `POST /admin/releases` | 维护者 | 创建发布（规格见上） |
 | `GET  /admin/releases` / `GET /admin/releases/:id` | 维护者 | 列表/详情（含代理实时心跳） |
 | `POST /admin/releases/:id/pause\|resume\|rollback` | 维护者 | 状态操作 |
 | `POST /admin/invalidations` | 维护者 | `{assetId, reason?}` 确认失效边界 |
 | `GET  /admin/invalidations` | 维护者 | 失效记录 |
-| `GET  /admin/proxies` / `GET /admin/state` | 维护者 | 代理登记表/全量持久化状态 |
+| `GET  /admin/proxies` / `GET /admin/state` | 维护者 | 代理登记表（含每代理台账摘要）/全量持久化状态与台账计数 |
+| `POST /__test/ledger-fault` `{dropNextAck:N}` | 测试 | 故障注入：下 N 个台账批次归档后销毁连接不回 ack（仅 e2e 验证回执丢失去重） |
 
 模拟上游（默认 `:9100`）：
 
@@ -345,8 +379,9 @@ npm test
 | --- | --- |
 | `GET /<业务路径>` | 按接入配置路由，缓存/回源，带观测响应头 |
 | `GET /__proxy/healthz` | 健康 + 当前配置版本 |
-| `GET /__proxy/status` | 配置、失效水位、缓存条目、统计、同步状态 |
-| `GET /__proxy/reads?limit=N` | 最近读取台账（最新在前） |
+| `GET /__proxy/status` | 配置、失效水位、缓存条目、统计、同步状态、`ledger` spool 状态（pending/gaps/计数） |
+| `GET /__proxy/reads?limit=N` | 最近读取台账内存环（最新在前，最多 300 条） |
+| `GET /__proxy/ledger` | 持久化未确认 spool：待传记录（id/seq/关键字段）与溢出 gap |
 
 ---
 

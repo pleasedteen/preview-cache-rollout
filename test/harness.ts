@@ -404,6 +404,44 @@ export class Harness {
     return r.data.reads;
   }
 
+  async proxyLedgerStatus(proxyId: string): Promise<any> {
+    const r = await getJson(`${this.proxyUrl(proxyId)}/__proxy/ledger`);
+    return r.data;
+  }
+
+  // ---------------- 发布器读取台账 ----------------
+
+  /** 按代理查询发布器持久化的读取台账（最新在前）。 */
+  async publisherReads(
+    proxyId: string,
+    opts: { limit?: number; order?: 'asc' | 'desc' } = {},
+  ): Promise<{ proxyId: string; total: number; reads: any[]; records: any[]; gaps: any[] }> {
+    const q = new URL(`${this.publisherUrl}/admin/reads`);
+    q.searchParams.set('proxyId', proxyId);
+    q.searchParams.set('limit', String(opts.limit ?? 5000));
+    if (opts.order) q.searchParams.set('order', opts.order);
+    const r = await getJson<any>(q.toString());
+    return r.data;
+  }
+
+  async publisherLedgerStats(): Promise<{ stats: any; proxies: any[] }> {
+    const r = await getJson<{ stats: any; proxies: any[] }>(`${this.publisherUrl}/admin/ledger/stats`);
+    return r.data;
+  }
+
+  /** 武装发布器故障注入：下 dropNextAck 个台账批次归档后丢弃回执（模拟回执丢失）。 */
+  async armLedgerAckFault(dropNextAck = 1): Promise<void> {
+    const r = await postJson(`${this.publisherUrl}/__test/ledger-fault`, { dropNextAck });
+    if (r.status >= 400) throw new Error(`arm ledger fault failed ${r.status}: ${JSON.stringify(r.data)}`);
+  }
+
+  /** 直接读取代理磁盘上的未确认台账 spool（用于精确断言 300 上限与 gap 区间）。 */
+  readProxySpool(proxyId: string): any {
+    const dir = this.proxyCacheDirs.get(proxyId);
+    if (!dir) throw new Error(`未知代理 ${proxyId}`);
+    return JSON.parse(readFileSync(join(dir, 'ledger-spool.json'), 'utf8'));
+  }
+
   async runCli(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
     return new Promise((resolveCli) => {
       let stdout = '';

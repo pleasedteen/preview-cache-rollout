@@ -63,6 +63,8 @@ async function main(): Promise<void> {
     shuttingDown = true;
     console.log(`[proxy ${proxyId}] received ${signal}, stopping...`);
     runtime.stop();
+    // 把未确认台账 spool 的防抖落盘写完，保证重启后尚存记录可补报。
+    await runtime.flushLedger();
     server.close(() => process.exit(0));
     // 立即断开空闲/在途连接，避免 keep-alive 让 close 回调迟迟不触发；2s 兜底强制退出。
     server.closeAllConnections?.();

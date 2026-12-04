@@ -179,6 +179,7 @@ export interface PublisherState {
 }
 
 export interface ReadRecord {
+  /** ISO 时间戳（请求完成时刻）。 */
   at: string;
   path: string;
   assetId: string | null;
@@ -187,5 +188,80 @@ export interface ReadRecord {
   revision: number | null;
   ageMs: number;
   durationMs: number;
+  /** 处理该请求时“接入”的配置版本快照——切版后才完成的慢请求仍归此版本。 */
   configVersion: string;
+  /** 接入时配置的维护者版本标签快照（与 configVersion 同一份不可变引用）。 */
+  targetVersion?: string;
+}
+
+/**
+ * 代理上报给发布器的一条台账记录：在 ReadRecord 之上带代理内单调序号与稳定幂等键。
+ * id 形如 `${proxyId}#${seq}`，回执丢失导致重传时发布器据此去重，只归档一次。
+ */
+export interface LedgerRecord extends ReadRecord {
+  id: string;
+  proxyId: string;
+  /** 代理内单调递增序号（跨重启持久化）。 */
+  seq: number;
+  /** 记录创建的毫秒时间戳（排序/区间统计用）。 */
+  atMs: number;
+}
+
+/**
+ * 代理本地未确认 spool 溢出时被淘汰的序号区间。
+ * 磁盘只保留最近 300 条未确认记录；更早被挤出的区间以 gap 形式随恢复同步上报，
+ * 发布器持久化后即可按代理查询“丢失区间”。
+ */
+export interface LedgerGap {
+  id: string;
+  proxyId: string;
+  firstSeq: number;
+  lastSeq: number;
+  lostCount: number;
+  reason: 'spool-overflow';
+  at: number;
+}
+
+/** 代理 -> 发布器的台账批量上报载荷（可随批次携带溢出区间标记）。 */
+export interface ReadLedgerBatch {
+  proxyId: string;
+  records: LedgerRecord[];
+  gaps?: LedgerGap[];
+  sentAt?: number;
+}
+
+/** 发布器对台账批次的确认：整批已持久化（重复记录计入 duplicates）。 */
+export interface ReadLedgerAck {
+  ok: true;
+  proxyId: string;
+  lastSeq: number;
+  recordsReceived: number;
+  recordsArchived: number;
+  duplicates: number;
+  gapsAccepted: number;
+  serverTime: number;
+}
+
+/** 发布器持久化的台账记录（附加归档时间）。 */
+export interface StoredLedgerRecord extends LedgerRecord {
+  receivedAt: number;
+}
+
+/** 发布器台账全局/每代理计数（用于运维与“空闲不再上传”验证）。 */
+export interface LedgerStats {
+  ingestRequests: number;
+  recordsReceived: number;
+  recordsArchived: number;
+  duplicates: number;
+  gapsReceived: number;
+  perProxy: Record<
+    string,
+    {
+      ingestRequests: number;
+      recordsArchived: number;
+      duplicates: number;
+      gaps: number;
+      lastAt: number;
+    }
+  >;
 }
