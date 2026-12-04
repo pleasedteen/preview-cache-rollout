@@ -1,0 +1,15 @@
+{
+  "name": "demo-v1 初始路由",
+  "targetVersion": "v1",
+  "routes": [
+    { "path": "/banner", "assetId": "banner", "ttlSeconds": 60 },
+    { "path": "/logo", "assetId": "logo", "ttlSeconds": 120 },
+    { "path": "/banner-alias", "assetId": "banner", "ttlSeconds": 60 },
+    { "path": "/slow", "assetId": "slow", "ttlSeconds": 60 }
+  ],
+  "batches": [
+    ["proxy-1"],
+    ["proxy-2"],
+    ["proxy-3"]
+  ]
+}

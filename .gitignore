@@ -1,0 +1,6 @@
+# 本地运行产物
+node_modules/
+.run/
+test-run-*/
+*.log
+.DS_Store

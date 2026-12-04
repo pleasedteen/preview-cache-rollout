@@ -1,0 +1,14 @@
+{
+  "name": "demo-v2 同一路径切到另一份素材",
+  "targetVersion": "v2",
+  "routes": [
+    { "path": "/banner", "assetId": "logo", "ttlSeconds": 60 },
+    { "path": "/logo", "assetId": "banner", "ttlSeconds": 120 },
+    { "path": "/banner-alias", "assetId": "banner", "ttlSeconds": 60 },
+    { "path": "/slow", "assetId": "slow", "ttlSeconds": 60 }
+  ],
+  "batches": [
+    ["proxy-1", "proxy-2"],
+    ["proxy-3"]
+  ]
+}

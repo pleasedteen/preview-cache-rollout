@@ -1,0 +1,24 @@
+{
+  "name": "material-cache-publisher",
+  "version": "1.0.0",
+  "private": true,
+  "description": "分批发布的本地素材缓存代理系统：发布器 + 可独立启停代理 + 模拟上游",
+  "type": "module",
+  "scripts": {
+    "test": "node --experimental-strip-types test/run-all.ts",
+    "typecheck": "tsc --noEmit",
+    "upstream": "node --experimental-strip-types src/upstream/main.ts",
+    "publisher": "node --experimental-strip-types src/publisher/main.ts",
+    "proxy": "node --experimental-strip-types src/proxy/main.ts",
+    "cli": "node --experimental-strip-types src/cli/main.ts",
+    "demo": "bash scripts/demo.sh",
+    "stop-demo": "bash scripts/stop-demo.sh"
+  },
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}
