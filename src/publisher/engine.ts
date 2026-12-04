@@ -1,12 +1,14 @@
-import type {
-  AppliedConfig,
-  ControlCommand,
-  HeartbeatRequest,
-  InvalidationRecord,
-  ProxyReleaseState,
-  ReleaseRecord,
-  ReleaseSpec,
-  RouteSpec,
+import {
+  INVALIDATION_BATCH_LIMIT,
+  type AppliedConfig,
+  type ControlCommand,
+  type HeartbeatRequest,
+  type InvalidationBatch,
+  type InvalidationRecord,
+  type ProxyReleaseState,
+  type ReleaseRecord,
+  type ReleaseSpec,
+  type RouteSpec,
 } from '../shared/types.ts';
 import { applyConfigVersion } from '../shared/util.ts';
 
@@ -70,6 +72,7 @@ export class ReleaseEngine {
     nextEpoch: number;
     releases: ReleaseRecord[];
     invalidations: InvalidationRecord[];
+    invalidationAcks: Record<string, number>;
   };
   private readonly persistFn: () => void;
   private readonly clockFn: () => number;
@@ -80,6 +83,7 @@ export class ReleaseEngine {
       nextEpoch: number;
       releases: ReleaseRecord[];
       invalidations: InvalidationRecord[];
+      invalidationAcks: Record<string, number>;
     },
     persist: () => void,
     clock: () => number = () => Date.now(),
@@ -212,6 +216,50 @@ export class ReleaseEngine {
     this.state.invalidations.push(record);
     this.persist();
     return record;
+  }
+
+  /**
+   * 记录某代理已持久化落实的失效游标。游标只进不退：
+   * 权威进度以代理心跳上报为准（它落实后才会上报），这里同时落盘，
+   * 发布器重启后仍可观测每个代理的补账进度，并作为续补参照。
+   */
+  acknowledgeInvalidations(proxyId: string, ack: number): boolean {
+    if (!Number.isFinite(ack) || ack <= 0) return false;
+    const prev = this.state.invalidationAcks[proxyId] ?? 0;
+    if (ack <= prev) return false;
+    this.state.invalidationAcks[proxyId] = ack;
+    this.persist();
+    return true;
+  }
+
+  /**
+   * 计算一次心跳轮次要下发给代理的失效批次（补账）。
+   *
+   * 以“本轮开始时”的完整失效历史与代理已确认游标为准：
+   * 1. 只考虑 epoch 严格大于 ack 的记录（游标之后的新/漏失效）；
+   * 2. 每个素材只保留该素材在本轮快照中的最后一次失效——代理只需把水位
+   *    推进到该 epoch 并清一次缓存；同一素材本轮之前的其余失效留待后续轮次；
+   * 3. 按 epoch 升序截断到 INVALIDATION_BATCH_LIMIT 条；
+   * 4. 只要还有任何 epoch 大于 ack 的记录未放进本批，hasMore=true。
+   *
+   * 追平且没有新失效时返回空批次，心跳双向传输的失效数据量恒为 0，
+   * 与完整失效历史长度无关。
+   */
+  buildInvalidationBatch(ack: number): InvalidationBatch {
+    const pending = this.state.invalidations.filter((r) => r.epoch > ack);
+    if (pending.length === 0) return { records: [], hasMore: false };
+
+    // 每素材取截至本轮开始时的最后一次失效（历史按 epoch 升序追加，后者覆盖前者）。
+    const latestByAsset = new Map<string, InvalidationRecord>();
+    for (const rec of pending) latestByAsset.set(rec.assetId, rec);
+    const deduped = [...latestByAsset.values()].sort((a, b) => a.epoch - b.epoch);
+
+    const limited = deduped.slice(0, INVALIDATION_BATCH_LIMIT);
+    const lastDeliveredEpoch = limited[limited.length - 1]!.epoch;
+    // 还有未下发记录：要么去重后仍超过单轮上限，要么被去重掉的更早失效尚未经轮次确认。
+    const hasMore =
+      deduped.length > limited.length || pending.some((r) => r.epoch > lastDeliveredEpoch);
+    return { records: limited, hasMore };
   }
 
   /**

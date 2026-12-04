@@ -1,6 +1,13 @@
 // 共享领域模型与线上协议类型。
 // 所有进程（上游 / 发布器 / 代理 / CLI / 测试）只依赖这里的结构。
 
+/**
+ * 离线/落后代理补账时，单次心跳最多下发的失效记录数。
+ * 配合“每素材每轮只下发截至轮开始的最后一次失效”，保证心跳负载有上界，
+ * 不会随完整失效历史增长。
+ */
+export const INVALIDATION_BATCH_LIMIT = 64;
+
 /** 一条路径路由规则：path 指向某个素材，ttlSeconds 决定该路径读取时的新鲜期。 */
 export interface RouteSpec {
   /** 精确路径（如 /banner）或以 /* 结尾的前缀（如 /assets/*）。 */
@@ -116,6 +123,8 @@ export interface ProxyStats {
   stale: number;
   errors: number;
   noRoute: number;
+  /** 启动后首次成功对账完成前，因不得命中未核实磁盘缓存而被拒绝（503）的请求数。 */
+  gated: number;
 }
 
 /** 代理 -> 发布器 的心跳/上报。 */
@@ -128,6 +137,12 @@ export interface HeartbeatRequest {
   cache: ProxyCacheReport;
   stats: ProxyStats;
   uptimeMs: number;
+  /**
+   * 代理已持久化落实的失效进度：它所持有各素材失效水位（epoch）中的最大值。
+   * 发布器只下发 epoch 严格大于该游标的失效，追平后心跳不再携带任何失效数据。
+   * 旧代理缺省该字段时按 0 处理（等价于从头补账）。
+   */
+  invalidationAck?: number;
 }
 
 /** 发布器 -> 代理 的控制命令。幂等：代理按 configVersion 去重。 */
@@ -145,9 +160,26 @@ export type ControlCommand =
     }
   | { kind: 'none' };
 
+/**
+ * 一次补账轮次下发给代理的失效批次。
+ * 分批规则（在发布器侧、以该轮心跳开始时的状态计算）：
+ * - 只包含 epoch 大于代理已确认游标的记录；
+ * - 每个漏掉失效的素材最多保留一条——截至本轮开始时该素材的最后一次失效，
+ *   同一素材在更早轮次之后、本轮之前的重复失效留到后续轮次；
+ * - 整批最多 INVALIDATION_BATCH_LIMIT（64）条，剩余由后续心跳轮次续补；
+ * - hasMore=true 表示发布器仍有未下发的失效历史，代理需要继续心跳补账。
+ */
+export interface InvalidationBatch {
+  records: InvalidationRecord[];
+  hasMore: boolean;
+}
+
 export interface HeartbeatResponse {
   command: ControlCommand;
+  /** 本批次失效记录（追平且无新失效时为空数组，负载不随失效历史增长）。 */
   invalidations: InvalidationRecord[];
+  /** 是否还有后续失效批次需要该代理继续补账。 */
+  hasMoreInvalidations: boolean;
   serverTime: number;
 }
 
@@ -163,6 +195,10 @@ export interface ProxyRegistryEntry {
   stats: ProxyStats | null;
   uptimeMs?: number;
   online: boolean;
+  /** 代理最近一次心跳确认的失效游标（已持久化落实的最大 epoch）。 */
+  invalidationAck?: number;
+  /** 最近一次心跳是否仍有失效批次待补。 */
+  hasMoreInvalidations?: boolean;
   /** 管理面序列化时附加：距上次心跳毫秒数。 */
   lastSeenAgoMs?: number;
 }
@@ -174,7 +210,13 @@ export interface PublisherState {
   nextEpoch: number;
   bootCount: number;
   releases: ReleaseRecord[];
+  /** 完整失效历史（含同一素材的重复失效），只追加、不裁剪。 */
   invalidations: InvalidationRecord[];
+  /**
+   * 每个代理已确认的失效游标（持久化落实的最大 epoch）。
+   * 权威进度仍以代理心跳上报为准；这里用于发布器重启后的可观测性与续补参照。
+   */
+  invalidationAcks: Record<string, number>;
   createdAt: number;
 }
 

@@ -79,25 +79,44 @@ export class CacheStore {
   }
 
   /**
-   * 应用发布器下发的失效记录。只推进更高的 epoch；
+   * 应用发布器下发的一个失效批次。只推进更高的 epoch；
    * 一旦某素材出现新边界，删除其缓存条目（若存在）。返回被清除的素材 id。
+   *
+   * 水位与删除动作先改内存元数据，落盘由调用方 await persist() 等待完成；
+   * 只有落盘成功后，代理才允许在心跳里把新水位作为确认游标上报，
+   * 保证“已确认的进度”绝不回退。
    */
   applyInvalidations(records: InvalidationRecord[]): string[] {
     const purged: string[] = [];
-    let changed = false;
     for (const rec of records) {
       const watermark = this.meta.invalidations[rec.assetId] ?? 0;
       if (rec.epoch <= watermark) continue;
       this.meta.invalidations[rec.assetId] = rec.epoch;
-      changed = true;
       if (this.meta.entries[rec.assetId]) {
         this.purgeEntryFiles(rec.assetId);
         delete this.meta.entries[rec.assetId];
         purged.push(rec.assetId);
       }
     }
-    if (changed) void this.persist();
     return purged;
+  }
+
+  /**
+   * 显式持久化元数据（失效水位/缓存条目）。
+   * 与 fire-and-forget 的 persist() 不同，落盘失败会抛出：调用方必须等它成功后，
+   * 才能把新水位作为“已确认进度”上报，保证确认过的游标一定已在磁盘上。
+   */
+  async flush(): Promise<void> {
+    await writeJsonAtomic(this.metaFile, this.meta);
+  }
+
+  /** 已持久化落实的失效进度：各素材水位中的最大 epoch（无水位时为 0）。 */
+  maxInvalidationAck(): number {
+    let max = 0;
+    for (const epoch of Object.values(this.meta.invalidations)) {
+      if (epoch > max) max = epoch;
+    }
+    return max;
   }
 
   invalidationWatermark(assetId: string): number {

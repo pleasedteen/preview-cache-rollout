@@ -11,6 +11,7 @@ function freshState(): PublisherState {
     bootCount: 0,
     releases: [],
     invalidations: [],
+    invalidationAcks: {},
     createdAt: Date.now(),
   };
 }
@@ -27,6 +28,11 @@ export class PublisherStore {
     this.state = loaded && loaded.version === 1 && Array.isArray(loaded.releases)
       ? loaded
       : freshState();
+    // 旧版本状态文件没有补账游标表：补一个空表，代理下次心跳即从头续补。
+    if (!this.state.invalidationAcks || typeof this.state.invalidationAcks !== 'object') {
+      this.state.invalidationAcks = {};
+    }
+    if (!Array.isArray(this.state.invalidations)) this.state.invalidations = [];
     this.state.bootCount += 1;
     this.save();
   }

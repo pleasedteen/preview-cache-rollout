@@ -264,18 +264,32 @@ export class Harness {
   }
 
   async startProxy(id: string, opts: ProxyStartOptions = {}): Promise<void> {
+    await this.startProxyWith(id, this.publisherUrl, this.dir('data', `proxy-${id}`), opts);
+  }
+
+  /**
+   * 用自定义发布器地址/缓存目录启动代理：
+   * - publisherUrl 可指向不可达端口，用于验证启动闸门；
+   * - 复用同一 cacheDir 重启即模拟代理重启续补。
+   */
+  async startProxyWith(
+    id: string,
+    publisherUrl: string,
+    cacheDir: string,
+    opts: ProxyStartOptions = {},
+  ): Promise<void> {
     const full: Required<ProxyStartOptions> = {
       applyDelayMs: opts.applyDelayMs ?? 0,
       pollMs: opts.pollMs ?? 40,
     };
     this.proxyOptions.set(id, full);
+    mkdirSync(cacheDir, { recursive: true });
     const name = `proxy-${id}`;
-    const cacheDir = this.dir('data', `proxy-${id}`);
     this.proxyCacheDirs.set(id, cacheDir);
     const svc = await this.startService(name, 'src/proxy/main.ts', [
       '--id', id,
       '--port', '0',
-      '--publisher', this.publisherUrl,
+      '--publisher', publisherUrl,
       '--upstream', this.upstreamUrl,
       '--cache-dir', cacheDir,
       '--poll-ms', String(full.pollMs),
@@ -284,6 +298,11 @@ export class Harness {
     ]);
     await svc.waitHealth('/__proxy/healthz');
     this.proxyUrls.set(id, `http://127.0.0.1:${svc.port}`);
+  }
+
+  /** 读取本次运行目录下的 JSON 文件（用于直接核对磁盘持久化内容）。 */
+  readRunJson(relParts: string[]): any {
+    return JSON.parse(readFileSync(join(this.runDir, ...relParts), 'utf8'));
   }
 
   async restartProxy(id: string, opts?: ProxyStartOptions): Promise<void> {

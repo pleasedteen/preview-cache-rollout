@@ -51,7 +51,7 @@ export class ProxyRuntime {
   /** 实际监听端口；--port 0 时由 main 在 listen 后回填。 */
   port: number;
   readonly cache: CacheStore;
-  readonly stats: ProxyStats = { hits: 0, misses: 0, stale: 0, errors: 0, noRoute: 0 };
+  readonly stats: ProxyStats = { hits: 0, misses: 0, stale: 0, errors: 0, noRoute: 0, gated: 0 };
   private readonly reads: ReadRecord[] = [];
   private readonly startedAt = Date.now();
   private readonly inFlight = new Map<string, Promise<OriginResult>>();
@@ -61,6 +61,18 @@ export class ProxyRuntime {
   private lastSyncAt = 0;
   private lastSyncError: string | null = null;
   private lastCommand: string | null = null;
+  /**
+   * 启动闸门：首次与发布器成功对账、且失效补账全部完成（无 hasMore 遗留）
+   * 之前为 false。闸门未开时业务请求一律 503，绝不命中尚未核实的磁盘旧缓存——
+   * 包括排在后续补账轮次里、边界尚未落实到的素材条目。
+   * 一旦开过，后续发布器短暂不可用不影响接流量（内存配置/水位已是核实过的）。
+   */
+  private primed = false;
+  /** 最近一次心跳发布器告知是否仍有失效批次待补。 */
+  private catchUpPending = false;
+  /** 累计下发的失效记录条数与补账轮次（观测用，稳态应停止增长）。 */
+  private invalidationsReceived = 0;
+  private catchUpRounds = 0;
   private readonly opts: ProxyRuntimeOptions;
 
   constructor(opts: ProxyRuntimeOptions) {
@@ -97,6 +109,11 @@ export class ProxyRuntime {
       upstreamUrl: this.opts.upstreamUrl,
       cacheDir: this.opts.cacheDir,
       config: this.config,
+      primed: this.primed,
+      catchUpPending: this.catchUpPending,
+      invalidationAck: this.cache.maxInvalidationAck(),
+      invalidationsReceived: this.invalidationsReceived,
+      catchUpRounds: this.catchUpRounds,
       lastSyncAt: this.lastSyncAt,
       lastSyncAgoMs: this.lastSyncAt ? Date.now() - this.lastSyncAt : null,
       lastSyncError: this.lastSyncError,
@@ -106,6 +123,11 @@ export class ProxyRuntime {
       stats: { ...this.stats },
       readsCount: this.reads.length,
     };
+  }
+
+  /** 启动闸门是否已打开（首次成功对账并落实失效边界）。 */
+  isPrimed(): boolean {
+    return this.primed;
   }
 
   getReads(limit: number): ReadRecord[] {
@@ -119,7 +141,16 @@ export class ProxyRuntime {
     }, delayMs ?? this.opts.pollMs);
   }
 
-  /** 与发布器对账：上报实际配置/缓存，接收命令与失效记录。 */
+  /**
+   * 与发布器对账：上报实际配置/缓存与已落实的失效游标，接收命令与一个失效批次。
+   *
+   * 失效补账协议（有界、可续）：
+   * - 心跳只携带一个数字游标 invalidationAck（各素材已落盘水位的最大值），
+   *   追平且无新失效时响应里的失效数组为空，双向数据量都不随历史增长；
+   * - 每轮最多收到 64 条，且每个漏掉失效的素材只有截至轮开始的最后一次失效；
+   * - 收到的批次先推进内存水位、清缓存，再 await 落盘；落盘成功后下一次心跳
+   *   才上报新游标，因此发布器/代理重启都从已确认进度续补，进度绝不回退。
+   */
   async syncOnce(): Promise<void> {
     if (this.syncing || this.stopped) return;
     this.syncing = true;
@@ -133,6 +164,7 @@ export class ProxyRuntime {
         cache: this.cache.report(),
         stats: { ...this.stats },
         uptimeMs: Date.now() - this.startedAt,
+        invalidationAck: this.cache.maxInvalidationAck(),
       };
       const { status, data } = await httpJson<HeartbeatResponse>(
         'POST',
@@ -142,17 +174,29 @@ export class ProxyRuntime {
       );
       if (status !== 200) throw new Error(`publisher heartbeat HTTP ${status}`);
       const resp = data as HeartbeatResponse;
+      const batch = resp.invalidations ?? [];
+
+      // 先在内存推进水位/清缓存，再 await 落盘。await 期间事件循环可处理其他请求，
+      // 因此落盘之后的所有状态提交（计数/闸门/catchUpPending）必须放在同一同步块，
+      // 避免 /__proxy/status 读到“水位已推进、轮次计数仍旧”的中间态。
+      const purged = batch.length > 0 ? this.cache.applyInvalidations(batch) : [];
+      if (batch.length > 0) await this.cache.flush();
+
+      // ---- 以下为无 await 同步提交块：本轮对账结果一次性可见 ----
       this.lastSyncAt = Date.now();
       this.lastSyncError = null;
-
-      const purged = this.cache.applyInvalidations(resp.invalidations ?? []);
-      if (purged.length > 0) {
-        console.log(`[proxy ${this.opts.proxyId}] 失效边界生效，清除缓存素材: ${purged.join(', ')}`);
+      if (batch.length > 0) {
+        this.invalidationsReceived += batch.length;
+        this.catchUpRounds += 1;
+        if (purged.length > 0) {
+          console.log(`[proxy ${this.opts.proxyId}] 失效边界生效，清除缓存素材: ${purged.join(', ')}`);
+        }
       }
+      this.catchUpPending = resp.hasMoreInvalidations === true;
 
       const cmd = resp.command;
       if ((cmd.kind === 'apply' || cmd.kind === 'rollback') && cmd.config.configVersion !== this.config.configVersion) {
-        // 模拟代理侧启用延迟：延迟期间旧配置仍在服务，切换在赋值那一刻原子生效。
+        // 启用延迟必须在同步提交块之外 await；配置切换本身仍是一次原子引用替换。
         if (this.opts.applyDelayMs > 0) await sleep(this.opts.applyDelayMs);
         const next: AppliedConfig = {
           configVersion: cmd.config.configVersion,
@@ -167,9 +211,17 @@ export class ProxyRuntime {
           `[proxy ${this.opts.proxyId}] 配置生效 ${next.configVersion} target=${next.targetVersion ?? '-'} routes=${next.routes.length}`,
         );
       }
+
+      // 首次成功对账（失效批次已落实落盘、命令已处理），且发布器确认没有更多
+      // 失效批次后，才打开启动闸门：补账未完成期间任何磁盘旧缓存都尚未核实，不得命中。
+      if (!this.primed && !this.catchUpPending) {
+        this.primed = true;
+        console.log(`[proxy ${this.opts.proxyId}] 首次对账完成且失效补账已追平，启动闸门打开，开始接业务流量`);
+      }
     } catch (err) {
       this.lastSyncError = (err as Error).message;
-      // 发布器不可达时不影响接请求：继续使用内存/磁盘上的当前配置与缓存。
+      // 发布器不可达时不影响已核实代理接请求：继续使用内存/磁盘上的当前配置与缓存。
+      // 但启动闸门未开时（从未成功对账）业务请求仍被拒绝，不会命中未核实的旧缓存。
     } finally {
       this.syncing = false;
     }
@@ -180,6 +232,23 @@ export class ProxyRuntime {
     const pathname = url.pathname;
     if (pathname.startsWith('/__proxy/')) {
       await this.handleAdmin(pathname, url, res);
+      return;
+    }
+
+    // 启动闸门：首次对账核实失效边界之前，不允许命中磁盘上的旧缓存（可能已被失效）。
+    // 管理面端点仍可用，便于观测就绪状态；业务请求返回 503 并计入 stats.gated。
+    if (!this.primed) {
+      this.stats.gated += 1;
+      res.writeHead(503, {
+        'content-type': 'application/json; charset=utf-8',
+        'x-proxy-id': this.opts.proxyId,
+        'x-proxy-primed': 'false',
+        'retry-after': '1',
+      });
+      res.end(JSON.stringify({
+        error: 'proxy not primed: waiting for first publisher reconciliation before serving cache',
+        proxyId: this.opts.proxyId,
+      }));
       return;
     }
 
@@ -354,7 +423,13 @@ export class ProxyRuntime {
       res.end(JSON.stringify(value, null, 2));
     };
     if (pathname === '/__proxy/healthz') {
-      json(200, { ok: true, role: 'material-proxy', proxyId: this.opts.proxyId, configVersion: this.config.configVersion });
+      json(200, {
+        ok: true,
+        role: 'material-proxy',
+        proxyId: this.opts.proxyId,
+        configVersion: this.config.configVersion,
+        primed: this.primed,
+      });
       return;
     }
     if (pathname === '/__proxy/status') {

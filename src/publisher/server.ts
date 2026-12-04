@@ -76,6 +76,7 @@ export function createPublisherServer(store: PublisherStore): PublisherServerHan
       const hb = (await readJsonBody(req)) as HeartbeatRequest;
       if (!hb.proxyId || !hb.applied) throw new ApiError(400, '心跳缺少 proxyId/applied');
       const now = Date.now();
+      const ack = Math.max(0, Math.floor(hb.invalidationAck ?? 0));
       const entry: ProxyRegistryEntry = {
         proxyId: hb.proxyId,
         pid: hb.pid,
@@ -87,12 +88,18 @@ export function createPublisherServer(store: PublisherStore): PublisherServerHan
         stats: hb.stats ?? null,
         uptimeMs: hb.uptimeMs,
         online: true,
+        invalidationAck: ack,
       };
       registry.set(hb.proxyId, entry);
       const command = engine.handleHeartbeat(hb);
+      // 补账批次按本轮心跳的已确认游标计算：追平后只返回空数组，负载与历史长度无关。
+      const batch = engine.buildInvalidationBatch(ack);
+      engine.acknowledgeInvalidations(hb.proxyId, ack);
+      entry.hasMoreInvalidations = batch.hasMore;
       const response: HeartbeatResponse = {
         command,
-        invalidations: store.state.invalidations,
+        invalidations: batch.records,
+        hasMoreInvalidations: batch.hasMore,
         serverTime: now,
       };
       sendJson(res, 200, response);
