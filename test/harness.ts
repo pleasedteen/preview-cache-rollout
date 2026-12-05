@@ -190,6 +190,10 @@ class Service {
 export interface ProxyStartOptions {
   applyDelayMs?: number;
   pollMs?: number;
+  /** 显式缓存目录（不传则用 data/proxy-<id>）；用于“同 ID 但缓存目录不同”的双启动。 */
+  cacheDir?: string;
+  /** 进程名后缀：同一 proxyId 的第二份实例用不同名字，避免端口文件互相覆盖。 */
+  serviceSuffix?: string;
 }
 
 /** 测试栈：一个模拟上游 + 一个发布器 + 三个代理，全部真实子进程。 */
@@ -199,7 +203,10 @@ export class Harness {
   readonly services = new Map<string, Service>();
   readonly proxyUrls = new Map<string, string>();
   readonly proxyCacheDirs = new Map<string, string>();
+  readonly proxyInstanceUrls = new Map<string, string>();
   private readonly proxyOptions = new Map<string, Required<ProxyStartOptions>>();
+  /** 同一 proxyId 可能有多份实例：记录每个实例自己的端口/服务名，供“双启动”场景使用。 */
+  readonly proxyInstances = new Map<string, string>();
   upstreamUrl = '';
   publisherUrl = '';
   upstreamPort = 0;
@@ -263,15 +270,18 @@ export class Harness {
     }
   }
 
-  async startProxy(id: string, opts: ProxyStartOptions = {}): Promise<void> {
+  async startProxy(id: string, opts: ProxyStartOptions = {}, cacheSubdir?: string): Promise<void> {
     const full: Required<ProxyStartOptions> = {
       applyDelayMs: opts.applyDelayMs ?? 0,
       pollMs: opts.pollMs ?? 40,
+      cacheDir: opts.cacheDir ?? '',
+      serviceSuffix: opts.serviceSuffix ?? '',
     };
     this.proxyOptions.set(id, full);
-    const name = `proxy-${id}`;
-    const cacheDir = this.dir('data', `proxy-${id}`);
+    const name = `proxy-${id}${full.serviceSuffix ? `-${full.serviceSuffix}` : ''}`;
+    const cacheDir = full.cacheDir || this.dir('data', cacheSubdir ?? `proxy-${id}`);
     this.proxyCacheDirs.set(id, cacheDir);
+    this.proxyInstances.set(name, id);
     const svc = await this.startService(name, 'src/proxy/main.ts', [
       '--id', id,
       '--port', '0',
@@ -283,7 +293,31 @@ export class Harness {
       '--port-file', this.portFile(name),
     ]);
     await svc.waitHealth('/__proxy/healthz');
-    this.proxyUrls.set(id, `http://127.0.0.1:${svc.port}`);
+    // 主实例（无后缀）才更新 proxyUrls；同 ID 的额外实例只登记在 proxyInstanceUrls，
+    // 避免把“这个 ID 的默认地址”指到后启动的实例，掩盖双启动前的主实例。
+    if (!full.serviceSuffix) this.proxyUrls.set(id, `http://127.0.0.1:${svc.port}`);
+    this.proxyInstanceUrls.set(name, `http://127.0.0.1:${svc.port}`);
+  }
+
+  /** 同一 proxyId 的第二份实例（独立端口、独立缓存目录，共用发布器/上游）。 */
+  async startProxyInstance(
+    id: string,
+    suffix: string,
+    opts: ProxyStartOptions & { cacheSubdir?: string } = {},
+  ): Promise<string> {
+    await this.startProxy(id, { ...opts, serviceSuffix: suffix }, opts.cacheSubdir ?? `proxy-${id}-${suffix}`);
+    return this.proxyInstanceUrls.get(`proxy-${id}-${suffix}`)!;
+  }
+
+  async stopProxyInstance(suffix: string, id: string): Promise<void> {
+    await this.services.get(`proxy-${id}-${suffix}`)?.stop();
+    this.services.delete(`proxy-${id}-${suffix}`);
+  }
+
+  proxyInstanceUrl(id: string, suffix: string): string {
+    const u = this.proxyInstanceUrls.get(`proxy-${id}${suffix ? `-${suffix}` : ''}`);
+    if (!u) throw new Error(`未知代理实例 ${id}/${suffix}`);
+    return u;
   }
 
   async restartProxy(id: string, opts?: ProxyStartOptions): Promise<void> {

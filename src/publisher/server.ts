@@ -6,6 +6,7 @@ import type {
   ReleaseSpec,
 } from '../shared/types.ts';
 import { ApiError, ReleaseEngine } from './engine.ts';
+import { LeaseManager } from './leases.ts';
 import type { PublisherStore } from './store.ts';
 
 const ONLINE_WINDOW_MS = 1_500;
@@ -37,6 +38,65 @@ function sendJson(res: ServerResponse, status: number, value: unknown): void {
   res.end(body);
 }
 
+/** 最近一次健康探测结果的小缓存，避免每次心跳都重复探测其他实例。 */
+const probeCache = new Map<string, { at: number; alive: boolean }>();
+const PROBE_CACHE_MS = 400;
+
+async function instanceAlive(instanceId: string, baseUrl: string): Promise<boolean> {
+  const cached = probeCache.get(instanceId);
+  if (cached && Date.now() - cached.at < PROBE_CACHE_MS) return cached.alive;
+  let alive = false;
+  try {
+    const res = await fetch(`${baseUrl}/__proxy/healthz`, { signal: AbortSignal.timeout(300) });
+    if (res.ok) {
+      const body = (await res.json()) as { ok?: boolean; instanceId?: string };
+      alive = Boolean(body?.ok) && (body?.instanceId === undefined || body.instanceId === instanceId);
+    }
+  } catch {
+    alive = false;
+  }
+  probeCache.set(instanceId, { at: Date.now(), alive });
+  return alive;
+}
+
+/** 探测在任实例是否仍在服务（只在与当前 active 不同的实例上报时使用）。 */
+async function probeActive(
+  lease: { activeInstanceId: string | null; activeBaseUrl?: string } | undefined,
+  hb: HeartbeatRequest,
+): Promise<boolean | undefined> {
+  if (!lease?.activeInstanceId || !lease.activeBaseUrl) return undefined;
+  if (lease.activeInstanceId === (hb.instanceId ?? null)) return undefined; // 同一实例无需探测
+  // 只有确实回应该 active 实例自己的健康检查才算“在任者仍活着”。
+  return instanceAlive(lease.activeInstanceId, lease.activeBaseUrl);
+}
+
+/**
+ * 检查当前批中“已 applied”的其他代理，其实际生效证据是否来自已经死掉的实例。
+ * 一旦探测确认在任实例不可达，立即作废该证据，避免第二批被旧的 applied 提前放行。
+ */
+async function collectDeadEvidence(
+  engine: ReleaseEngine,
+  leases: LeaseManager,
+  hb: HeartbeatRequest,
+): Promise<string[]> {
+  const dead: string[] = [];
+  for (const rec of engine.list()) {
+    if (rec.status !== 'running' && rec.status !== 'paused') continue;
+    const ids = rec.batches[rec.currentBatch];
+    if (!ids) continue;
+    for (const pid of ids) {
+      if (pid === hb.proxyId) continue;
+      const ps = rec.proxies[pid];
+      if (!ps || ps.phase !== 'applied') continue;
+      const lease = leases.get(pid);
+      if (!lease?.activeInstanceId || !lease.activeBaseUrl) continue;
+      const alive = await instanceAlive(lease.activeInstanceId, lease.activeBaseUrl);
+      if (!alive) dead.push(pid);
+    }
+  }
+  return dead;
+}
+
 function publicProxy(entry: ProxyRegistryEntry, now: number): ProxyRegistryEntry & { online: boolean; lastSeenAgoMs: number } {
   return { ...entry, online: now - entry.lastSeen <= ONLINE_WINDOW_MS, lastSeenAgoMs: now - entry.lastSeen };
 }
@@ -44,13 +104,18 @@ function publicProxy(entry: ProxyRegistryEntry, now: number): ProxyRegistryEntry
 export interface PublisherServerHandle {
   server: Server;
   engine: ReleaseEngine;
+  leases: LeaseManager;
   registry: Map<string, ProxyRegistryEntry>;
   start: (port: number) => Promise<Server>;
   stop: () => Promise<void>;
+  /** 启动后校验持久化的代理租约（在任实例不可达就标记失效）。 */
+  refreshLeases: () => Promise<void>;
 }
 
 export function createPublisherServer(store: PublisherStore): PublisherServerHandle {
-  const engine = new ReleaseEngine(store.state, () => store.save());
+  // 租约表与发布状态同一份持久化文件：发布器重启后仍能区分代理前后任。
+  const leases = new LeaseManager(store.state, () => store.save());
+  const engine = new ReleaseEngine(store.state, () => store.save(), leases);
   const registry = new Map<string, ProxyRegistryEntry>();
   const server = createServer((req, res) => {
     void handle(req, res).catch((err) => {
@@ -76,24 +141,77 @@ export function createPublisherServer(store: PublisherStore): PublisherServerHan
       const hb = (await readJsonBody(req)) as HeartbeatRequest;
       if (!hb.proxyId || !hb.applied) throw new ApiError(400, '心跳缺少 proxyId/applied');
       const now = Date.now();
+
+      // 1) 先判定 active 角色：同一 proxyId 只允许一份接素材请求，旧实例不能覆盖新实例。
+      // 若来者是另一个实例，先探测“在任实例是否还活着”：活着则冻结新实例（在任者优先），
+      // 确认不可达才让新实例接班（旧代理退出后新代理可立即接力）。
+      const activeAlive = await probeActive(leases.get(hb.proxyId), hb);
+      const lease = leases.decide(hb, activeAlive);
+      // 当前批中其他已 applied 的代理若其实例已死，先作废其证据（闸门不得凭旧证据放行）。
+      for (const deadId of await collectDeadEvidence(engine, leases, hb)) {
+        leases.markDead(deadId);
+        console.log(`[publisher] 代理 ${deadId} 的在任实例已不可达，作废其实际生效证据（等待继任实例确认）`);
+      }
+      if (!lease.isActive) {
+        // 迟到心跳：只记录“它还在”，绝不更新实际生效版本/缓存/统计，也拿不到命令。
+        const stale = registry.get(hb.proxyId);
+        if (stale) stale.lastSeen = now;
+        const fencedResponse: HeartbeatResponse = {
+          command: { kind: 'none' },
+          invalidations: store.state.invalidations,
+          serverTime: now,
+          role: 'standby',
+          leaseGeneration: lease.generation,
+          fenced: true,
+          isActive: false,
+          activeInstanceId: lease.activeInstanceId ?? undefined,
+        };
+        sendJson(res, 200, fencedResponse);
+        return;
+      }
+
+      // 2) active 实例：采纳其上报（本地登记 + 持久化最后采纳配置），再推进发布状态机。
+      leases.accept(hb);
+      const previous = registry.get(hb.proxyId);
+      const leaseRec = leases.get(hb.proxyId);
       const entry: ProxyRegistryEntry = {
         proxyId: hb.proxyId,
-        pid: hb.pid,
-        port: hb.port,
-        baseUrl: hb.baseUrl,
+        instanceId: hb.instanceId,
+        leaseGeneration: lease.generation,
+        leaseExpiresAt: leaseRec?.leaseExpiresAt,
+        activeSince: lease.changed || previous?.instanceId !== hb.instanceId
+          ? now
+          : (previous?.activeSince ?? now),
         lastSeen: now,
+        lastActiveSeen: now,
         applied: hb.applied,
         cache: hb.cache ?? null,
         stats: hb.stats ?? null,
         uptimeMs: hb.uptimeMs,
+        pid: hb.pid,
+        port: hb.port,
+        baseUrl: hb.baseUrl,
         online: true,
       };
+      if (lease.changed) {
+        console.log(
+          `[publisher] 代理 ${hb.proxyId} active 实例换代 -> ${(hb.instanceId ?? '').slice(0, 8) || '-'} gen=${lease.generation}`,
+        );
+      }
       registry.set(hb.proxyId, entry);
-      const command = engine.handleHeartbeat(hb);
+
+      const command = engine.handleHeartbeat(hb, lease);
       const response: HeartbeatResponse = {
         command,
         invalidations: store.state.invalidations,
         serverTime: now,
+        role: 'active',
+        leaseGeneration: lease.generation,
+        fenced: false,
+        isActive: true,
+        activeInstanceId: lease.activeInstanceId ?? undefined,
+        // active 继任实例在首个请求前恢复“发布器最后一次采纳的配置”（可见即已生效）。
+        lastAcceptedConfig: leases.acceptedConfig(hb.proxyId),
       };
       sendJson(res, 200, response);
       return;
@@ -171,7 +289,9 @@ export function createPublisherServer(store: PublisherStore): PublisherServerHan
   return {
     server,
     engine,
+    leases,
     registry,
+    refreshLeases: () => leases.refreshLiveness(instanceAlive),
     async start(port: number) {
       await new Promise<void>((resolve, reject) => {
         server.once('error', reject);

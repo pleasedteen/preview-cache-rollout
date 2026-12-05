@@ -52,10 +52,13 @@ async function main(): Promise<void> {
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : port;
   runtime.port = actualPort;
+  runtime.baseUrl = `http://127.0.0.1:${actualPort}`;
   if (portFile) await writeJsonAtomic(portFile, { port: actualPort });
 
   console.log(`[proxy ${proxyId}] listening on http://127.0.0.1:${actualPort} cache=${cacheDir} poll=${pollMs}ms applyDelay=${applyDelayMs}ms`);
-  console.log(`[proxy ${proxyId}] publisher=${publisherUrl} upstream=${upstreamUrl} initialConfig=${runtime.config.configVersion}`);
+  console.log(`[proxy ${proxyId}] publisher=${publisherUrl} upstream=${upstreamUrl} initialConfig=${runtime.config.configVersion} instance=${runtime.instanceId.slice(0, 8)}`);
+  // 端口确定后补报一次：让发布器尽快看到新实例（并据此判断是否接班）。
+  void runtime.announce();
 
   let shuttingDown = false;
   const shutdown = async (signal: string): Promise<void> => {

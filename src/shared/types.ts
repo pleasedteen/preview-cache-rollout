@@ -60,6 +60,11 @@ export interface ProxyReleaseState {
   /** 回退命令使用的配置版本（等于 baseline.configVersion）。 */
   rollbackConfigVersion: string | null;
   rollbackAppliedVersion: string | null;
+  /**
+   * 当前批尚未确认“新代理实际生效”时，闸门要等待的实例代数
+   * （同一 proxyId 被继任实例顶替后必须重新收到继任者的实际生效心跳）。
+   */
+  appliedLease?: number | null;
   commandedAt?: number;
   appliedAt?: number;
   rollbackCommandedAt?: number;
@@ -118,9 +123,25 @@ export interface ProxyStats {
   noRoute: number;
 }
 
+/** 代理实例的角色。同一 proxyId 同一时刻只允许一个 active 实例接业务请求。 */
+export type ProxyRole = 'active' | 'standby';
+
 /** 代理 -> 发布器 的心跳/上报。 */
 export interface HeartbeatRequest {
   proxyId: string;
+  /**
+   * 代理进程实例的唯一标识（每次进程启动都会生成新值）。
+   * 发布器用它区分同一 proxyId 的前任/继任实例：旧实例迟到的心跳不能覆盖新实例。
+   */
+  instanceId?: string;
+  /** 本实例进程启动时间（毫秒时间戳）。 */
+  instanceStartedAt?: number;
+  /** 本实例上一次被授予的租约代数（回声栅栏，可选）。 */
+  leaseGeneration?: number;
+  /** 对账间隔，发布器据此计算该实例的租约超时。 */
+  pollMs?: number;
+  /** 代理侧启用延迟；发布器计算租约时一并考虑，避免正常启用窗口被误判为失联。 */
+  applyDelayMs?: number;
   pid: number;
   port: number;
   baseUrl?: string;
@@ -149,22 +170,76 @@ export interface HeartbeatResponse {
   command: ControlCommand;
   invalidations: InvalidationRecord[];
   serverTime: number;
+  /** 本次心跳是否被授予 active 角色（同一 proxyId 只允许一份接业务请求）。 */
+  role: ProxyRole;
+  /** 该代理当前持有的租约代数；被继任者顶替后旧实例的代数不再增长。 */
+  leaseGeneration: number;
+  /** 为 true 时表示本实例不是当前 active 实例，命令被冻结（仍会收到失效边界）。 */
+  fenced: boolean;
+  /** 是否是当前 active 实例。 */
+  isActive: boolean;
+  /** 当前 active 实例的 instanceId（不含其他全能信息，仅用于对账/排障）。 */
+  activeInstanceId?: string;
+  /**
+   * 发布器最后一次采纳的配置（上一任 active 实例实际生效的配置，持久化）。
+   * active 继任实例在首个请求前据此恢复路由与 TTL；待命实例忽略它。
+   */
+  lastAcceptedConfig?: AppliedConfig | null;
 }
 
-/** 发布器内存中的代理登记表（重启后由代理心跳重建）。 */
+/**
+ * 发布器内存中的代理登记（每个 proxyId 对应一条“当前 active 实例”的记录）。
+ * 重启后由代理心跳重建；持久化的租约表（PublisherState.proxyLeases）负责跨重启的前后任判定。
+ */
 export interface ProxyRegistryEntry {
   proxyId: string;
-  pid?: number;
-  port?: number;
-  baseUrl?: string;
+  /** 当前 active 实例标识；同一 proxyId 只有这一个是 active。 */
+  instanceId?: string;
+  /** 当前租约代数（每次换任/发布器启动都会推进）。 */
+  leaseGeneration?: number;
+  /** 当前租约到期时间（活跃实例按心跳续租；过期后任何实例都可接班）。 */
+  leaseExpiresAt?: number;
+  /** 最后一次被授予 active 的时间。 */
+  activeSince?: number;
+  /** 该实例最后一次心跳（含被冻结的迟到心跳）的时间。 */
   lastSeen: number;
+  /** 最后一次以 active 身份心跳的时间，用于 /admin 的 online 判定。 */
+  lastActiveSeen?: number;
+  /** 最近一次被采纳（active）上报的实际配置与缓存。 */
   applied: AppliedConfig | null;
   cache: ProxyCacheReport | null;
   stats: ProxyStats | null;
   uptimeMs?: number;
+  pid?: number;
+  port?: number;
+  baseUrl?: string;
   online: boolean;
   /** 管理面序列化时附加：距上次心跳毫秒数。 */
   lastSeenAgoMs?: number;
+}
+
+/** 发布器持久化的代理租约（发布器重启后据此区分前后任）。 */
+export interface ProxyLeaseRecord {
+  proxyId: string;
+  /** 当前 active 实例标识。 */
+  activeInstanceId: string | null;
+  /** 当前活跃实例的进程启动时间与 pid，用于重启后判断“还是不是同一个进程”。 */
+  activeInstanceStartedAt?: number;
+  activePid?: number;
+  /** 当前活跃实例的服务地址：发布器据此探测“在任实例是否还活着”。 */
+  activeBaseUrl?: string;
+  /** 租约代数：只增不减。 */
+  generation: number;
+  /** 租约到期时间；发布器停机不影响租约本身（代理在任期间继续服务）。 */
+  leaseExpiresAt: number;
+  /** 最近一次被采纳的心跳时间。 */
+  lastActiveSeen?: number;
+  /** 最近一次被授予 active 的时间。 */
+  activeSince?: number;
+  /** 发布器最后一次采纳（active 实例实际上报）的完整配置；继任者据此在首个请求前恢复路由与 TTL。 */
+  config?: AppliedConfig | null;
+  /** 这是哪一次发布器进程授予的租约（用于重启后区分前后任，不对外暴露）。 */
+  bootId?: string;
 }
 
 /** 发布器持久化状态。 */
@@ -175,6 +250,8 @@ export interface PublisherState {
   bootCount: number;
   releases: ReleaseRecord[];
   invalidations: InvalidationRecord[];
+  /** 代理 active 租约表（同一 proxyId 的前后任判定，跨发布器重启保留）。 */
+  proxyLeases: Record<string, ProxyLeaseRecord>;
   createdAt: number;
 }
 

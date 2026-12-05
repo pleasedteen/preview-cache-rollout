@@ -11,6 +11,7 @@ function freshState(): PublisherState {
     bootCount: 0,
     releases: [],
     invalidations: [],
+    proxyLeases: {},
     createdAt: Date.now(),
   };
 }
@@ -27,6 +28,10 @@ export class PublisherStore {
     this.state = loaded && loaded.version === 1 && Array.isArray(loaded.releases)
       ? loaded
       : freshState();
+    // 兼容旧状态文件：补上租约表，保证跨版本重启也能区分代理前后任。
+    if (!this.state.proxyLeases || typeof this.state.proxyLeases !== 'object') {
+      this.state.proxyLeases = {};
+    }
     this.state.bootCount += 1;
     this.save();
   }

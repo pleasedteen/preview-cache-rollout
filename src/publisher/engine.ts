@@ -9,6 +9,7 @@ import type {
   RouteSpec,
 } from '../shared/types.ts';
 import { applyConfigVersion } from '../shared/util.ts';
+import type { LeaseDecision, LeaseManager } from './leases.ts';
 
 /** 带 HTTP 状态码的业务错误，由 HTTP 层转成响应。 */
 export class ApiError extends Error {
@@ -73,6 +74,8 @@ export class ReleaseEngine {
   };
   private readonly persistFn: () => void;
   private readonly clockFn: () => number;
+  /** active 租约（判定代理前后任与当前批闸门的“实际生效”归属）。 */
+  private readonly leases: LeaseManager;
 
   constructor(
     state: {
@@ -82,10 +85,12 @@ export class ReleaseEngine {
       invalidations: InvalidationRecord[];
     },
     persist: () => void,
+    leases: LeaseManager,
     clock: () => number = () => Date.now(),
   ) {
     this.state = state;
     this.persistFn = persist;
+    this.leases = leases;
     this.clockFn = clock;
   }
 
@@ -217,8 +222,11 @@ export class ReleaseEngine {
   /**
    * 处理一次代理心跳，返回该代理此刻应执行的命令。
    * 状态推进、批次闸门、暂停/回退全部在这一个入口内完成。
+   *
+   * 只有被授予 active 角色的实例心跳才会推进状态/拿命令：
+   * 同一 proxyId 的旧实例（迟到心跳）即使上报了新版本号也不能被认可。
    */
-  handleHeartbeat(hb: HeartbeatRequest): ControlCommand {
+  handleHeartbeat(hb: HeartbeatRequest, lease: LeaseDecision): ControlCommand {
     let command: ControlCommand = { kind: 'none' };
     let mutated = false;
 
@@ -227,9 +235,12 @@ export class ReleaseEngine {
       const ps = rec.proxies[hb.proxyId];
       if (!ps) continue;
 
-      if (this.reconcileReport(rec, ps, hb)) mutated = true;
-      const cmd = this.commandForProxy(rec, ps, hb);
-      if (cmd.kind !== 'none') command = cmd;
+      if (lease.isActive) {
+        if (this.reconcileReport(rec, ps, hb, lease)) mutated = true;
+        const cmd = this.commandForProxy(rec, ps, hb, lease);
+        if (cmd.kind !== 'none') command = cmd;
+      }
+      // 批次推进始终按持久化状态重算：即使本次心跳被冻结，也能识别已由 active 实例满足的闸门。
       if (this.advance(rec)) mutated = true;
     }
 
@@ -237,10 +248,46 @@ export class ReleaseEngine {
     return command;
   }
 
+  /**
+   * active 实例换任/接班：同一 proxyId 的报告证据必须来自当前实例。
+   * 已 applied 的代理若被继任实例顶替，回到 commanded，等待继任者实际生效后才放行。
+   */
+  private noteLeaseChange(rec: ReleaseRecord, ps: ProxyReleaseState, lease: LeaseDecision): boolean {
+    if (!lease.changed) return false;
+    // 换代必须被记录（哪怕当前阶段不是 applied）：它说明同一 proxyId 换了实例，
+    // 该代理此前（以及后续）的实际生效证据都必须按新代数重新确认。
+    if (ps.phase === 'waiting' || ps.phase === 'commanded') {
+      ps.appliedLease = lease.generation;
+      rec.updatedAt = this.clock();
+      this.addEvent(
+        rec,
+        'proxy-instance-changed',
+        `${ps.proxyId} active 实例换代（代数 ${lease.generation}）：需由新实例重新上报实际生效`,
+      );
+      return true;
+    }
+    if (ps.phase !== 'applied' && ps.phase !== 'rolled-back') return false;
+    ps.phase = 'commanded';
+    ps.appliedConfigVersion = null;
+    ps.appliedAt = undefined;
+    ps.appliedLease = lease.generation;
+    this.addEvent(
+      rec,
+      'proxy-instance-changed',
+      `${ps.proxyId} active 实例换代（代数 ${lease.generation}）：${ps.proxyId} 需重新上报实际生效后才放行`,
+    );
+    return true;
+  }
+
   /** 用代理上报的实际生效版本校正状态（发布器重启后这是接手的关键）。 */
-  private reconcileReport(rec: ReleaseRecord, ps: ProxyReleaseState, hb: HeartbeatRequest): boolean {
+  private reconcileReport(
+    rec: ReleaseRecord,
+    ps: ProxyReleaseState,
+    hb: HeartbeatRequest,
+    lease: LeaseDecision,
+  ): boolean {
     const reported = hb.applied?.configVersion ?? 'empty';
-    let changed = false;
+    let changed = this.noteLeaseChange(rec, ps, lease);
 
     if (rec.status === 'rolling_back') {
       // 回退期间，代理可能刚好完成了本发布的切换（在途 apply 收尾），先承认它。
@@ -253,6 +300,7 @@ export class ReleaseEngine {
         ps.phase = 'applied';
         ps.appliedConfigVersion = reported;
         ps.appliedAt = this.clock();
+        ps.appliedLease = lease.generation;
         this.addEvent(rec, 'proxy-applied', `${ps.proxyId} 实际启用 ${rec.targetVersion}（回退前收尾）`);
         changed = true;
       }
@@ -274,6 +322,7 @@ export class ReleaseEngine {
       ps.phase = 'applied';
       ps.appliedConfigVersion = reported;
       ps.appliedAt = this.clock();
+      ps.appliedLease = lease.generation;
       this.addEvent(rec, 'proxy-applied', `${ps.proxyId} 实际启用目标版本 ${rec.targetVersion}`);
       return true;
     }
@@ -284,6 +333,7 @@ export class ReleaseEngine {
     rec: ReleaseRecord,
     ps: ProxyReleaseState,
     hb: HeartbeatRequest,
+    lease: LeaseDecision,
   ): ControlCommand {
     if (rec.status === 'rolling_back') {
       return this.rollbackCommand(rec, ps, hb);
@@ -296,20 +346,25 @@ export class ReleaseEngine {
     const batch = rec.batches[cursor]!;
     if (!batch.includes(hb.proxyId)) return { kind: 'none' }; // 批次闸门：未轮到的代理拿不到目标配置
 
-    if (ps.phase === 'applied') return { kind: 'none' };
+    if (ps.phase === 'applied' && ps.appliedLease === lease.generation) return { kind: 'none' };
 
-    if (ps.phase === 'waiting') {
+    if (ps.phase === 'waiting' || ps.phase === 'applied') {
       // 首次向该代理下发：把它当前实际上报的配置原样存为基线（各自发布前的配置）。
-      const baseline: AppliedConfig = hb.applied
-        ? {
-            configVersion: hb.applied.configVersion,
-            routes: hb.applied.routes.map((r) => ({ ...r })),
-            releaseId: hb.applied.releaseId,
-            targetVersion: hb.applied.targetVersion,
-          }
-        : { configVersion: 'empty', routes: [] };
-      ps.baseline = baseline;
+      // 若是继任实例接替已 applied 的代理，则沿用其基线；除非基线不存在才重新捕获。
+      if (!ps.baseline || ps.phase === 'waiting') {
+        const baseline: AppliedConfig = hb.applied
+          ? {
+              configVersion: hb.applied.configVersion,
+              routes: hb.applied.routes.map((r) => ({ ...r })),
+              releaseId: hb.applied.releaseId,
+              targetVersion: hb.applied.targetVersion,
+            }
+          : { configVersion: 'empty', routes: [] };
+        ps.baseline = baseline;
+      }
       ps.phase = 'commanded';
+      ps.appliedConfigVersion = null;
+      ps.appliedLease = lease.generation;
       ps.commandedAt = this.clock();
       this.addEvent(rec, 'switch-commanded', `${ps.proxyId} 收到 ${rec.targetVersion} 切换命令（批次 ${cursor}）`);
       this.persist(); // 基线与命令状态立即落盘，发布器随时重启都可重建同一命令
@@ -364,6 +419,31 @@ export class ReleaseEngine {
     let advanced = false;
     while (rec.currentBatch < rec.batches.length) {
       const ids = rec.batches[rec.currentBatch]!;
+      // 闸门以“当前 active 实例的实际生效”为准：
+      // 若本批某代理被继任实例顶替（applied 记录属于旧代数），必须在推进前回到 commanded，
+      // 让发布器把目标命令重新发给在任实例，等到它上报实际生效后才放行。
+      let reopened = false;
+      for (const id of ids) {
+        const ps = rec.proxies[id];
+        if (!ps || ps.phase !== 'applied') continue;
+        const lease = this.leases.get(id);
+        if (lease && typeof ps.appliedLease === 'number' && ps.appliedLease !== lease.generation) {
+          ps.phase = 'commanded';
+          ps.appliedConfigVersion = null;
+          ps.appliedAt = undefined;
+          ps.appliedLease = lease.generation;
+          reopened = true;
+          this.addEvent(
+            rec,
+            'proxy-instance-changed',
+            `${id} 的 active 实例已换代（代数 ${lease.generation}），本批重新等待其实际生效`,
+          );
+        }
+      }
+      if (reopened) {
+        changed = true;
+        break;
+      }
       const allApplied = ids.every((id) => rec.proxies[id]?.phase === 'applied');
       if (!allApplied) break;
       rec.currentBatch += 1;

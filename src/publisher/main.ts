@@ -16,6 +16,8 @@ async function main(): Promise<void> {
   const address = server.address();
   const actualPort = typeof address === 'object' && address ? address.port : port;
   if (portFile) await writeJsonAtomic(portFile, { port: actualPort });
+  // 在任代理的新实例可能正在等接班：启动后立即校验租约，旧实例不可达就即刻放行。
+  void handle.refreshLeases();
 
   console.log(`[publisher] control plane listening on http://127.0.0.1:${actualPort}`);
   console.log(`[publisher] state dir=${dataDir} bootCount=${store.state.bootCount} releases=${store.state.releases.length}`);
