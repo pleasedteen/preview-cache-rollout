@@ -128,6 +128,13 @@ export interface HeartbeatRequest {
   cache: ProxyCacheReport;
   stats: ProxyStats;
   uptimeMs: number;
+  /**
+   * 代理侧当前挂起的“延迟启用”目标配置版本（收到命令后正在等待启用延迟、
+   * 尚未原子替换生效配置）。没有挂起的延迟启用时为 null/缺省。
+   * 发布器据此判断回退是否真正收敛：只要还有挂起的切换，就不能宣告回退完成，
+   * 避免迟到的延迟切换在回退结束后才生效。
+   */
+  pendingEnable?: string | null;
 }
 
 /** 发布器 -> 代理 的控制命令。幂等：代理按 configVersion 去重。 */

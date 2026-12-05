@@ -190,6 +190,15 @@ export class ReleaseEngine {
     rec.status = 'rolling_back';
     rec.pauseRequested = false;
     this.addEvent(rec, 'rollback-requested', '将把所有已被本发布触及的代理恢复到各自基线配置');
+
+    // 尚未向任何代理下发过切换（全部 waiting，例如批次代理一直离线）：
+    // 回退没有对象，发布单直接结束为 rolled_back，不必等待心跳闸门。
+    const touched = Object.values(rec.proxies).filter((p) => p.phase !== 'waiting');
+    if (touched.length === 0) {
+      rec.status = 'rolled_back';
+      this.addEvent(rec, 'rolled-back', '切换命令尚未下发给任何代理，无需回退，直接结束回退');
+    }
+
     this.touch(rec);
     this.persist();
     return rec;
@@ -227,7 +236,13 @@ export class ReleaseEngine {
       const ps = rec.proxies[hb.proxyId];
       if (!ps) continue;
 
-      if (this.reconcileReport(rec, ps, hb)) mutated = true;
+      // 回退中的对账与正常发布不同：以“实际配置 + 是否还有挂起启用”为准收敛，
+      // 任何一次命令响应丢失都能靠后续心跳幂等重发自愈。
+      if (rec.status === 'rolling_back') {
+        if (this.reconcileRollback(rec, ps, hb)) mutated = true;
+      } else if (this.reconcileActiveReport(rec, ps, hb)) {
+        mutated = true;
+      }
       const cmd = this.commandForProxy(rec, ps, hb);
       if (cmd.kind !== 'none') command = cmd;
       if (this.advance(rec)) mutated = true;
@@ -237,45 +252,62 @@ export class ReleaseEngine {
     return command;
   }
 
-  /** 用代理上报的实际生效版本校正状态（发布器重启后这是接手的关键）。 */
-  private reconcileReport(rec: ReleaseRecord, ps: ProxyReleaseState, hb: HeartbeatRequest): boolean {
+  /** 正常发布（running/paused）期间，用代理上报的实际生效版本校正状态（重启接手的关键）。 */
+  private reconcileActiveReport(rec: ReleaseRecord, ps: ProxyReleaseState, hb: HeartbeatRequest): boolean {
     const reported = hb.applied?.configVersion ?? 'empty';
-    let changed = false;
-
-    if (rec.status === 'rolling_back') {
-      // 回退期间，代理可能刚好完成了本发布的切换（在途 apply 收尾），先承认它。
-      if (
-        ps.phase !== 'applied' &&
-        ps.phase !== 'rolled-back' &&
-        ps.applyConfigVersion &&
-        reported === ps.applyConfigVersion
-      ) {
-        ps.phase = 'applied';
-        ps.appliedConfigVersion = reported;
-        ps.appliedAt = this.clock();
-        this.addEvent(rec, 'proxy-applied', `${ps.proxyId} 实际启用 ${rec.targetVersion}（回退前收尾）`);
-        changed = true;
-      }
-      if (
-        ps.phase === 'rollback-commanded' &&
-        ps.rollbackConfigVersion &&
-        reported === ps.rollbackConfigVersion
-      ) {
-        ps.phase = 'rolled-back';
-        ps.rollbackAppliedVersion = reported;
-        ps.rolledBackAt = this.clock();
-        this.addEvent(rec, 'proxy-rolled-back', `${ps.proxyId} 已恢复发布前配置`);
-        changed = true;
-      }
-      return changed;
-    }
-
     if (ps.phase !== 'applied' && ps.applyConfigVersion && reported === ps.applyConfigVersion) {
       ps.phase = 'applied';
       ps.appliedConfigVersion = reported;
       ps.appliedAt = this.clock();
       this.addEvent(rec, 'proxy-applied', `${ps.proxyId} 实际启用目标版本 ${rec.targetVersion}`);
       return true;
+    }
+    return false;
+  }
+
+  /**
+   * 回退期间的真相对账。关键不变量：
+   * 1. 已发出回退命令（rollback-commanded）后，绝不能因为代理仍上报新版而把阶段
+   *    回退成 applied——那通常意味着回退响应丢失，命令层会继续幂等重发回退；
+   * 2. 只有代理上报“基线版本”且没有挂起的延迟启用（pendingEnable 为空）时，
+   *    才承认它已回到基线。否则迟到的切换定时器仍可能在回退宣告完成后翻新版；
+   * 3. phase=commanded 且代理仍上报基线，说明切换从未实际生效（apply 响应丢失，
+   *    或代理还在可撤销的启用等待窗口）：直接走回退收敛，不再死等 apply 证据。
+   */
+  private reconcileRollback(rec: ReleaseRecord, ps: ProxyReleaseState, hb: HeartbeatRequest): boolean {
+    const reported = hb.applied?.configVersion ?? 'empty';
+    const pending = typeof hb.pendingEnable === 'string' && hb.pendingEnable.length > 0
+      ? hb.pendingEnable
+      : null;
+    let changed = false;
+
+    // 迟到的 apply 实际生效证据：仅在回退命令尚未发出时承认，推进到 applied，
+    // 随后 commandForProxy 会立刻补发回退。
+    if (
+      ps.phase === 'commanded' &&
+      ps.applyConfigVersion &&
+      reported === ps.applyConfigVersion
+    ) {
+      ps.phase = 'applied';
+      ps.appliedConfigVersion = reported;
+      ps.appliedAt = this.clock();
+      this.addEvent(rec, 'proxy-applied', `${ps.proxyId} 实际启用 ${rec.targetVersion}（回退前收尾）`);
+      changed = true;
+    }
+
+    const baselineKey = ps.rollbackConfigVersion ?? ps.baseline?.configVersion ?? null;
+    if (
+      baselineKey &&
+      ps.phase !== 'rolled-back' &&
+      reported === baselineKey &&
+      pending === null &&
+      ps.phase !== 'waiting'
+    ) {
+      ps.phase = 'rolled-back';
+      ps.rollbackAppliedVersion = reported;
+      ps.rolledBackAt = this.clock();
+      this.addEvent(rec, 'proxy-rolled-back', `${ps.proxyId} 已恢复发布前配置 ${baselineKey}`);
+      changed = true;
     }
     return changed;
   }
@@ -325,21 +357,34 @@ export class ReleaseEngine {
   }
 
   private rollbackCommand(rec: ReleaseRecord, ps: ProxyReleaseState, _hb: HeartbeatRequest): ControlCommand {
-    // 从未被本发布触及的代理（还在后续批次）无需回退。
+    // 从未被本发布触及的代理（还在后续批次，连切换命令都未下发）无需回退，
+    // 也不参与回退完成闸门——发布单可直接结束回退。
     if (ps.phase === 'waiting' || ps.phase === 'rolled-back') return { kind: 'none' };
-    // apply 尚在途中（代理还没上报生效）时，等下一次心跳先 reconcile。
-    if (ps.phase !== 'applied' && ps.phase !== 'rollback-commanded') return { kind: 'none' };
 
     if (!ps.baseline) {
+      // 正常流程中基线在首次下发 apply 时已从心跳原样捕获；这里只做防御性兜底。
       ps.baseline = { configVersion: 'empty', routes: [] };
       this.addEvent(rec, 'baseline-missing', `${ps.proxyId} 缺少基线，回退为空配置`);
     }
+
+    // 回退目标版本固定为发布前基线；幂等：重复心跳不重复写状态/事件。
     if (!ps.rollbackConfigVersion) {
       ps.rollbackConfigVersion = ps.baseline.configVersion;
+    }
+
+    // commanded：apply 响应可能丢失、或代理仍在可撤销的启用等待窗口（上报仍是基线）；
+    // applied：代理已实际启用新版（含回退前在途收尾）。两种情况都立即下发基线回退命令，
+    // 代理侧会撤销挂起的延迟切换；rollback-commanded 时则幂等重发（应对回退响应丢失）。
+    if (ps.phase !== 'rollback-commanded') {
+      const from = ps.phase;
       ps.phase = 'rollback-commanded';
       ps.rollbackCommandedAt = this.clock();
-      this.addEvent(rec, 'rollback-commanded', `${ps.proxyId} 恢复基线 ${ps.baseline.configVersion}`);
-      this.persist();
+      this.addEvent(
+        rec,
+        'rollback-commanded',
+        `${ps.proxyId} 恢复基线 ${ps.baseline.configVersion}（此前阶段 ${from}）`,
+      );
+      this.persist(); // 回退命令状态立即落盘，发布器随时重启都可重建同一命令
     }
     return { kind: 'rollback', config: ps.baseline };
   }
@@ -350,7 +395,13 @@ export class ReleaseEngine {
 
     if (rec.status === 'rolling_back') {
       const touched = Object.values(rec.proxies).filter((p) => p.phase !== 'waiting');
-      if (touched.length > 0 && touched.every((p) => p.phase === 'rolled-back')) {
+      if (touched.length === 0) {
+        // 防御性兜底：没有任何被触及的代理时，回退闸门立即满足。
+        rec.status = 'rolled_back';
+        rec.pauseRequested = false;
+        this.addEvent(rec, 'rolled-back', '没有代理被本发布触及，回退直接结束');
+        changed = true;
+      } else if (touched.every((p) => p.phase === 'rolled-back')) {
         rec.status = 'rolled_back';
         rec.pauseRequested = false;
         this.addEvent(rec, 'rolled-back', `${touched.length} 个代理全部恢复发布前配置`);

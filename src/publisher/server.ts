@@ -5,6 +5,8 @@ import type {
   ProxyRegistryEntry,
   ReleaseSpec,
 } from '../shared/types.ts';
+import { FaultManager, type AddHeartbeatFaultInput } from '../shared/faults.ts';
+import { sleep } from '../shared/util.ts';
 import { ApiError, ReleaseEngine } from './engine.ts';
 import type { PublisherStore } from './store.ts';
 
@@ -52,6 +54,7 @@ export interface PublisherServerHandle {
 export function createPublisherServer(store: PublisherStore): PublisherServerHandle {
   const engine = new ReleaseEngine(store.state, () => store.save());
   const registry = new Map<string, ProxyRegistryEntry>();
+  const faults = new FaultManager();
   const server = createServer((req, res) => {
     void handle(req, res).catch((err) => {
       const status = err instanceof ApiError ? err.status : 500;
@@ -95,7 +98,55 @@ export function createPublisherServer(store: PublisherStore): PublisherServerHan
         invalidations: store.state.invalidations,
         serverTime: now,
       };
+
+      // 测试故障注入：在响应离开发布器前模拟丢失/延迟（状态机已照常推进并落盘，
+      // 与真实“服务端已处理、响应在网络中丢失”一致）。
+      const fault = faults.match(hb.proxyId, command);
+      if (fault) {
+        faults.consume(fault);
+        console.log(
+          `[publisher][fault] rule=${fault.id} mode=${fault.mode} proxy=${hb.proxyId} `
+          + `command=${command.kind} hits=${fault.hits}/${fault.remaining + fault.hits}`,
+        );
+        if (fault.mode === 'drop') {
+          // 直接销毁连接：代理侧 fetch 失败并在下一次对账重发，命令幂等可自愈。
+          res.socket?.destroy();
+          return;
+        }
+        if (fault.delayMs > 0) await sleep(fault.delayMs);
+      }
+
       sendJson(res, 200, response);
+      return;
+    }
+
+    // ---------- 测试故障注入（仅 e2e/演练使用，无规则时不影响任何流量）----------
+    if (p === '/__test/faults' && method === 'GET') {
+      sendJson(res, 200, { rules: faults.list() });
+      return;
+    }
+
+    if (p === '/__test/faults/heartbeat' && method === 'POST') {
+      const body = (await readJsonBody(req)) as AddHeartbeatFaultInput;
+      if (!body || (body.mode !== 'drop' && body.mode !== 'delay')) {
+        throw new ApiError(400, '故障规则必须指定 mode=drop|delay');
+      }
+      const rule = faults.add(body);
+      console.log(`[publisher][fault] 新增规则 ${rule.id}: mode=${rule.mode} proxy=${rule.proxyId ?? '*'} command=${rule.commandKind ?? '*'} remaining=${rule.remaining} delayMs=${rule.delayMs}`);
+      sendJson(res, 201, { rule });
+      return;
+    }
+
+    if (p === '/__test/faults/reset' && method === 'POST') {
+      faults.reset();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    const faultDelete = p.match(/^\/__test\/faults\/([^/]+)$/);
+    if (faultDelete && method === 'DELETE') {
+      const ok = faults.remove(decodeURIComponent(faultDelete[1]!));
+      sendJson(res, ok ? 200 : 404, { ok });
       return;
     }
 

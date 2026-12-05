@@ -3,6 +3,7 @@ import { Harness } from './harness.ts';
 import { runBatchSuite } from './suites/batch-rollout.ts';
 import { runTakeoverSuite } from './suites/takeover.ts';
 import { runInvalidationSuite } from './suites/invalidation.ts';
+import { runRollbackRecoverySuite } from './suites/rollback-recovery.ts';
 
 async function main(): Promise<void> {
   const startedAt = Date.now();
@@ -20,6 +21,7 @@ async function main(): Promise<void> {
       { name: '分批切版', fn: runBatchSuite },
       { name: '故障接手', fn: runTakeoverSuite },
       { name: '缓存失效', fn: runInvalidationSuite },
+      { name: '回退恢复', fn: runRollbackRecoverySuite },
     ];
 
     for (const suite of suites) {
@@ -44,7 +46,7 @@ async function main(): Promise<void> {
   const { ok, elapsedMs } = report.finish();
   const budgetMs = 80_000;
   const withinBudget = elapsedMs < budgetMs;
-  console.log(`80 秒预算检查: ${withinBudget ? 'PASS' : 'FAIL'}（${(elapsedMs / 1000).toFixed(1)}s / 80s，引导+三套件总墙钟 ${((Date.now() - startedAt) / 1000).toFixed(1)}s）`);
+  console.log(`80 秒预算检查: ${withinBudget ? 'PASS' : 'FAIL'}（${(elapsedMs / 1000).toFixed(1)}s / 80s，引导+全部套件总墙钟 ${((Date.now() - startedAt) / 1000).toFixed(1)}s）`);
 
   if (!ok || bootstrapFailed || !withinBudget) {
     console.error('\n测试未全部通过。失败时可查看上述服务日志目录中的日志。');

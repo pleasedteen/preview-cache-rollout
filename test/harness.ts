@@ -11,6 +11,7 @@ import type {
   ReleaseRecord,
   ReleaseSpec,
 } from '../src/shared/types.ts';
+import type { AddHeartbeatFaultInput, HeartbeatFaultRule } from '../src/shared/faults.ts';
 
 export const PROJECT_ROOT = resolve(import.meta.dirname, '..');
 const NODE = process.execPath;
@@ -383,6 +384,50 @@ export class Harness {
   async listInvalidations(): Promise<InvalidationRecord[]> {
     const r = await getJson<{ invalidations: InvalidationRecord[] }>(`${this.publisherUrl}/admin/invalidations`);
     return r.data.invalidations;
+  }
+
+  // ---------------- 故障注入（响应丢失 / 延迟） ----------------
+
+  /** 在发布器上添加一条心跳响应故障规则，返回带 id/hits/remaining 的规则。 */
+  async addPublisherFault(input: AddHeartbeatFaultInput): Promise<HeartbeatFaultRule> {
+    const r = await postJson<{ rule: HeartbeatFaultRule }>(
+      `${this.publisherUrl}/__test/faults/heartbeat`,
+      input,
+    );
+    if (r.status >= 400) throw new Error(`addPublisherFault failed ${r.status}: ${JSON.stringify(r.data)}`);
+    return r.data.rule;
+  }
+
+  async listPublisherFaults(): Promise<HeartbeatFaultRule[]> {
+    const r = await getJson<{ rules: HeartbeatFaultRule[] }>(`${this.publisherUrl}/__test/faults`);
+    return r.data.rules;
+  }
+
+  async resetPublisherFaults(): Promise<void> {
+    await postJson(`${this.publisherUrl}/__test/faults/reset`, {});
+  }
+
+  /** 等待某条故障规则至少命中 minHits 次（响应确实被丢弃/延迟）。 */
+  async waitFaultHits(ruleId: string, minHits = 1, timeoutMs = 8_000): Promise<HeartbeatFaultRule> {
+    await waitFor(
+      async () => {
+        const rule = (await this.listPublisherFaults()).find((r) => r.id === ruleId);
+        return Boolean(rule && rule.hits >= minHits);
+      },
+      { timeoutMs, intervalMs: 20, label: `故障规则 ${ruleId} 命中 ${minHits} 次` },
+    );
+    const rule = (await this.listPublisherFaults()).find((r) => r.id === ruleId);
+    if (!rule) throw new Error(`故障规则 ${ruleId} 不存在`);
+    return rule;
+  }
+
+  /** 读取某个服务的完整日志文件（用于断言“某条配置从未生效”等）。 */
+  readServiceLog(name: string): string {
+    try {
+      return readFileSync(this.logFile(name), 'utf8');
+    } catch {
+      return '';
+    }
   }
 
   async upstreamUpdate(assetId: string, patch: { content?: string; contentType?: string; delayMs?: number }): Promise<void> {
