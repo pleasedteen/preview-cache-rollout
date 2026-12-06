@@ -8,6 +8,8 @@ export interface UpstreamAssetMeta {
   delayMs: number;
   updatedAt: number;
   size: number;
+  /** 本进程内实际回源次数（缓存 HIT 不经过上游，可用于验证预热复用）。 */
+  fetchCount: number;
 }
 
 interface StoredAsset extends UpstreamAssetMeta {
@@ -43,7 +45,10 @@ export class MockUpstream {
     this.defaultDelayMs = opts.defaultDelayMs ?? 0;
     const loaded = readJsonFile<UpstreamPersistFile>(this.persistFile);
     if (loaded?.assets) {
-      for (const a of loaded.assets) this.assets.set(a.id, a);
+      for (const a of loaded.assets) {
+        // fetchCount 是纯运行期计数，不参与持久化，重启后从 0 重新统计。
+        this.assets.set(a.id, { ...a, fetchCount: 0 });
+      }
     }
   }
 
@@ -59,6 +64,7 @@ export class MockUpstream {
       delayMs: this.defaultDelayMs,
       updatedAt: Date.now(),
       size: Buffer.byteLength(content, 'utf8'),
+      fetchCount: 0,
     };
     this.assets.set(id, asset);
     void this.scheduleSave();
@@ -75,6 +81,7 @@ export class MockUpstream {
       delayMs: this.defaultDelayMs,
       updatedAt: 0,
       size: 0,
+      fetchCount: 0,
     };
     const next: StoredAsset = {
       ...base,
@@ -193,6 +200,7 @@ export class MockUpstream {
         }
         // 模拟慢上游：延迟在回源路径上真实生效（缓存命中不经过这里）。
         if (asset.delayMs > 0) await sleep(asset.delayMs);
+        asset.fetchCount += 1;
         res.writeHead(200, {
           'content-type': asset.contentType,
           'x-asset-id': asset.id,

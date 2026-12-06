@@ -52,6 +52,7 @@ export interface PublisherServerHandle {
 export function createPublisherServer(store: PublisherStore): PublisherServerHandle {
   const engine = new ReleaseEngine(store.state, () => store.save());
   const registry = new Map<string, ProxyRegistryEntry>();
+  engine.setRegistryLookup((id) => registry.get(id));
   const server = createServer((req, res) => {
     void handle(req, res).catch((err) => {
       const status = err instanceof ApiError ? err.status : 500;
@@ -85,6 +86,7 @@ export function createPublisherServer(store: PublisherStore): PublisherServerHan
         applied: hb.applied,
         cache: hb.cache ?? null,
         stats: hb.stats ?? null,
+        preheat: hb.preheat ?? null,
         uptimeMs: hb.uptimeMs,
         online: true,
       };
@@ -94,6 +96,7 @@ export function createPublisherServer(store: PublisherStore): PublisherServerHan
         command,
         invalidations: store.state.invalidations,
         serverTime: now,
+        preheat: engine.preheatManifestFor(hb),
       };
       sendJson(res, 200, response);
       return;

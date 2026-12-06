@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from 'node:fs';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { RouteSpec } from './types.ts';
+import type { PreheatItem, RouteSpec } from './types.ts';
 
 export const sleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
@@ -23,6 +23,22 @@ export function hashRoutes(routes: RouteSpec[]): string {
 /** 配置版本键：携带发布单 id、维护者版本标签与路由哈希，天然幂等且可追溯。 */
 export function applyConfigVersion(releaseId: string, targetVersion: string, routes: RouteSpec[]): string {
   return `cfg:${releaseId}:${targetVersion}:${hashRoutes(routes)}`;
+}
+
+/**
+ * 由目标路由推导预热素材清单：
+ * 同一素材被多条路由引用时只预热一次，TTL 取最小值（最严格的新鲜期），
+ * 保证按任何一条目标路由读取时该副本都仍然新鲜。
+ */
+export function preheatItems(routes: RouteSpec[]): PreheatItem[] {
+  const map = new Map<string, number>();
+  for (const r of routes) {
+    const prev = map.get(r.assetId);
+    if (prev === undefined || r.ttlSeconds < prev) map.set(r.assetId, r.ttlSeconds);
+  }
+  return [...map.entries()]
+    .map(([assetId, ttlSeconds]) => ({ assetId, ttlSeconds }))
+    .sort((a, b) => a.assetId.localeCompare(b.assetId));
 }
 
 /**

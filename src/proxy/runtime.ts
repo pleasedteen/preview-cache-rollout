@@ -1,10 +1,12 @@
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type {
   AppliedConfig,
   HeartbeatRequest,
   HeartbeatResponse,
+  PreheatItem,
+  ProxyPreheatReport,
   ProxyStats,
   ReadRecord,
   RouteSpec,
@@ -35,6 +37,17 @@ interface AssetRead extends OriginResult {
   ageMs: number;
 }
 
+/** 持久化到磁盘的预热任务：代理/发布器重启后可接着跑、复用仍有效的预热结果。 */
+interface StoredPreheatJob {
+  configVersion: string;
+  batchIndex: number;
+  items: PreheatItem[];
+  startedAt: number;
+  updatedAt: number;
+}
+
+/** 后台预热两轮之间的间隔：到期/失效的素材会在该粒度上被重新准备。 */
+const PREHEAT_LOOP_MS = 300;
 const READ_RING_MAX = 300;
 
 /**
@@ -61,6 +74,13 @@ export class ProxyRuntime {
   private lastSyncAt = 0;
   private lastSyncError: string | null = null;
   private lastCommand: string | null = null;
+  /** 当前预热任务（null 表示无预热）；持久化在 preheat-job.json，重启后接着跑。 */
+  private preheatJob: StoredPreheatJob | null = null;
+  private preheatRunning = false;
+  private preheatTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 发布器在心跳响应中给出的、预热素材的全局失效水位（assetId -> epoch）。 */
+  private preheatWatermarks: Record<string, number> = {};
+  private readonly preheatFile: string;
   private readonly opts: ProxyRuntimeOptions;
 
   constructor(opts: ProxyRuntimeOptions) {
@@ -68,22 +88,29 @@ export class ProxyRuntime {
     mkdirSync(opts.cacheDir, { recursive: true });
     this.port = opts.port;
     this.configFile = join(opts.cacheDir, 'applied-config.json');
+    this.preheatFile = join(opts.cacheDir, 'preheat-job.json');
     this.cache = new CacheStore(opts.cacheDir);
     const loaded = readJsonFile<AppliedConfig>(this.configFile);
     this.config = loaded && typeof loaded.configVersion === 'string' && Array.isArray(loaded.routes)
       ? loaded
       : { configVersion: 'empty', routes: [] };
+    const job = readJsonFile<StoredPreheatJob>(this.preheatFile);
+    if (job && typeof job.configVersion === 'string' && Array.isArray(job.items)) {
+      this.preheatJob = job;
+    }
   }
 
-  /** 启动对账一次（先落实失效边界/命令），再开启周期对账。 */
+  /** 启动对账一次（先落实失效边界/命令），再开启周期对账；若磁盘上有未完成预热则续跑。 */
   async start(): Promise<void> {
     await this.syncOnce();
+    if (this.preheatJob) this.kickPreheat();
     this.scheduleNext(50);
   }
 
   stop(): void {
     this.stopped = true;
     if (this.loopTimer) clearTimeout(this.loopTimer);
+    if (this.preheatTimer) clearTimeout(this.preheatTimer);
   }
 
   getStatus(): Record<string, unknown> {
@@ -103,6 +130,7 @@ export class ProxyRuntime {
       lastCommand: this.lastCommand,
       invalidations: this.cache.invalidationMap(),
       cacheEntries: this.cache.report().entries,
+      preheat: this.preheatReport(),
       stats: { ...this.stats },
       readsCount: this.reads.length,
     };
@@ -133,6 +161,7 @@ export class ProxyRuntime {
         cache: this.cache.report(),
         stats: { ...this.stats },
         uptimeMs: Date.now() - this.startedAt,
+        preheat: this.preheatReport(),
       };
       const { status, data } = await httpJson<HeartbeatResponse>(
         'POST',
@@ -149,9 +178,14 @@ export class ProxyRuntime {
       if (purged.length > 0) {
         console.log(`[proxy ${this.opts.proxyId}] 失效边界生效，清除缓存素材: ${purged.join(', ')}`);
       }
+      // 记录发布器侧预热素材的全局失效水位：已见到但本地尚未追平的边界会让预热判定为未就绪。
+      this.preheatWatermarks = resp.preheat?.watermarks ? { ...resp.preheat.watermarks } : {};
 
       const cmd = resp.command;
-      if ((cmd.kind === 'apply' || cmd.kind === 'rollback') && cmd.config.configVersion !== this.config.configVersion) {
+      if (cmd.kind === 'preheat') {
+        // 预热命令不改变生效配置：只安排后台按目标 TTL 备齐素材，可重复下发、可跨重启续跑。
+        this.acceptPreheatJob(cmd.configVersion, cmd.batchIndex, cmd.items);
+      } else if ((cmd.kind === 'apply' || cmd.kind === 'rollback') && cmd.config.configVersion !== this.config.configVersion) {
         // 模拟代理侧启用延迟：延迟期间旧配置仍在服务，切换在赋值那一刻原子生效。
         if (this.opts.applyDelayMs > 0) await sleep(this.opts.applyDelayMs);
         const next: AppliedConfig = {
@@ -162,17 +196,155 @@ export class ProxyRuntime {
         };
         this.config = next;
         await writeJsonAtomic(this.configFile, next);
+        // 已真正切到预热目标（或回退离开）：预热任务结束，未完成的也不再需要。
+        this.clearPreheatJob(next.configVersion);
         this.lastCommand = `${cmd.kind}:${next.configVersion}`;
         console.log(
           `[proxy ${this.opts.proxyId}] 配置生效 ${next.configVersion} target=${next.targetVersion ?? '-'} routes=${next.routes.length}`,
         );
       }
+      // 自愈：每次成功对账后，若仍持有（磁盘恢复或命令下发的）预热任务，确保后台轮询在跑。
+      if (this.preheatJob) this.kickPreheat();
     } catch (err) {
       this.lastSyncError = (err as Error).message;
       // 发布器不可达时不影响接请求：继续使用内存/磁盘上的当前配置与缓存。
     } finally {
       this.syncing = false;
     }
+  }
+
+  // ---------------- 批次预热（不切换生效配置） ----------------
+
+  /** 接受/刷新预热任务。同一目标版本的重复命令只更新清单；新版本则整体替换。 */
+  private acceptPreheatJob(configVersion: string, batchIndex: number, items: PreheatItem[]): void {
+    const existing = this.preheatJob;
+    if (existing && existing.configVersion === configVersion) {
+      const same =
+        existing.items.length === items.length &&
+        existing.items.every((it, i) => it.assetId === items[i]?.assetId && it.ttlSeconds === items[i]?.ttlSeconds);
+      if (same) {
+        this.kickPreheat();
+        return;
+      }
+    }
+    const now = Date.now();
+    this.preheatJob = {
+      configVersion,
+      batchIndex,
+      items: items.map((it) => ({ ...it })),
+      startedAt: existing?.configVersion === configVersion ? existing.startedAt : now,
+      updatedAt: now,
+    };
+    void this.persistPreheatJob();
+    console.log(
+      `[proxy ${this.opts.proxyId}] 预热任务 ${configVersion}（批次 ${batchIndex}）：${items
+        .map((i) => i.assetId)
+        .join(', ')}`,
+    );
+    this.kickPreheat();
+  }
+
+  /** 配置已切换后清理预热任务；仅当任务属于该配置版本时才删除，避免误删新任务。 */
+  private clearPreheatJob(switchedConfigVersion: string): void {
+    if (!this.preheatJob) return;
+    if (this.preheatJob.configVersion !== switchedConfigVersion) return;
+    this.preheatJob = null;
+    if (this.preheatTimer) {
+      clearTimeout(this.preheatTimer);
+      this.preheatTimer = null;
+    }
+    this.preheatRunning = false;
+    try {
+      rmSync(this.preheatFile, { force: true });
+    } catch {
+      // 清理失败不阻塞切换。
+    }
+    console.log(`[proxy ${this.opts.proxyId}] 预热任务结束（配置已切到 ${switchedConfigVersion}）`);
+  }
+
+  private async persistPreheatJob(): Promise<void> {
+    if (this.preheatJob) await writeJsonAtomic(this.preheatFile, this.preheatJob);
+  }
+
+  /** 启动后台预热轮询（带重入保护）；每轮把缺失/过期/被失效的素材重新回源备齐。 */
+  private kickPreheat(): void {
+    if (this.stopped || !this.preheatJob) return;
+    if (this.preheatRunning) return;
+    this.preheatRunning = true;
+    void this.runPreheatPass()
+      .catch((err) => {
+        this.lastSyncError = `preheat: ${(err as Error).message}`;
+      })
+      .finally(() => {
+        this.preheatRunning = false;
+        if (this.stopped || !this.preheatJob) return;
+        this.preheatTimer = setTimeout(() => this.kickPreheat(), PREHEAT_LOOP_MS);
+      });
+  }
+
+  /** 一轮预热：逐个素材核对 TTL 与失效水位，只回源真正需要重新准备的素材。 */
+  private async runPreheatPass(): Promise<void> {
+    const job = this.preheatJob;
+    if (!job) return;
+    let changed = false;
+    for (const item of job.items) {
+      if (this.stopped || this.preheatJob !== job) return;
+      // 已有仍在 TTL 内的副本即复用；失效边界已在对账时删除旧条目，因此缺失自然触发重备。
+      if (this.cache.hasFreshEntry(item.assetId, item.ttlSeconds)) continue;
+      try {
+        await this.fetchFromOrigin(item.assetId); // 与请求路径共用单飞，避免与真实读取重复回源
+        changed = true;
+      } catch (err) {
+        // 慢回源/上游故障：下一轮继续重试；预热期间旧版缓存与旧配置照常服务。
+        console.log(
+          `[proxy ${this.opts.proxyId}] 预热 ${item.assetId} 暂时失败，下轮重试: ${(err as Error).message}`,
+        );
+      }
+    }
+    if (changed) {
+      job.updatedAt = Date.now();
+      await this.persistPreheatJob();
+    }
+  }
+
+  /** 构造随心跳上报的预热进度（无任务时为 null）。 */
+  private preheatReport(): ProxyPreheatReport | null {
+    const job = this.preheatJob;
+    if (!job) return null;
+    const now = Date.now();
+    let ready = true;
+    const items = job.items.map((item) => {
+      // 就绪 = 存在未过 TTL 的副本，且本地已落实该素材的失效水位。
+      // 失效边界在对账时先推进水位再删旧条目，因此“水位已落实 + 新鲜条目”
+      // 天然排除了越过边界的旧副本；发布器闸门还会用全局水位再复核一次。
+      const entry = this.cache.hasFreshEntry(item.assetId, item.ttlSeconds, now);
+      const isReady = Boolean(entry);
+      if (!isReady) ready = false;
+      return {
+        assetId: item.assetId,
+        ttlSeconds: item.ttlSeconds,
+        ready: isReady,
+        fetchedAt: entry?.fetchedAt ?? null,
+        ageMs: entry ? now - entry.fetchedAt : null,
+        revision: entry?.revision ?? null,
+      };
+    });
+    // 本地失效水位是否已追平发布器告知的全局水位。
+    // 重启后首个心跳尚无清单（preheatWatermarks 为空）时不报落后：发布器闸门会用全局水位兜底复核。
+    const hasManifest = Object.keys(this.preheatWatermarks).length > 0;
+    const watermarksAhead =
+      !hasManifest ||
+      job.items.every(
+        (item) =>
+          this.cache.invalidationWatermark(item.assetId) >= (this.preheatWatermarks[item.assetId] ?? 0),
+      );
+    return {
+      configVersion: job.configVersion,
+      ready,
+      running: this.preheatRunning,
+      watermarksAhead,
+      items,
+    };
   }
 
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

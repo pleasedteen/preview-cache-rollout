@@ -390,6 +390,19 @@ export class Harness {
     if (r.status >= 400) throw new Error(`upstreamUpdate failed ${r.status}: ${JSON.stringify(r.data)}`);
   }
 
+  /** 读取模拟上游素材元信息（含进程内回源计数 fetchCount）。 */
+  async upstreamMeta(): Promise<Array<{ id: string; revision: number; delayMs: number; fetchCount: number }>> {
+    const r = await getJson<{ assets: Array<{ id: string; revision: number; delayMs: number; fetchCount: number }> }>(
+      `${this.upstreamUrl}/__admin/assets`,
+    );
+    return r.data.assets;
+  }
+
+  async upstreamFetchCount(assetId: string): Promise<number> {
+    const a = (await this.upstreamMeta()).find((x) => x.id === assetId);
+    return a?.fetchCount ?? 0;
+  }
+
   async proxyGet(proxyId: string, path: string): Promise<HttpResponse> {
     return httpRequest(`${this.proxyUrl(proxyId)}${path}`);
   }

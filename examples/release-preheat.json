@@ -1,0 +1,15 @@
+{
+  "name": "demo-preheat 带批次预热的发布",
+  "targetVersion": "v2-warm",
+  "preheat": true,
+  "routes": [
+    { "path": "/banner", "assetId": "banner", "ttlSeconds": 60 },
+    { "path": "/logo", "assetId": "logo", "ttlSeconds": 120 },
+    { "path": "/banner-alias", "assetId": "banner", "ttlSeconds": 60 },
+    { "path": "/slow", "assetId": "slow", "ttlSeconds": 60 }
+  ],
+  "batches": [
+    ["proxy-1"],
+    ["proxy-2", "proxy-3"]
+  ]
+}

@@ -31,6 +31,50 @@ export interface ReleaseSpec {
    * 引擎才会放行下一批。代理 id 可在发布创建后才上线（会一直等待其心跳）。
    */
   batches: string[][];
+  /**
+   * 可选的批次预热开关（默认 false，沿用现有“直接下发切换命令”的流程）。
+   * 开启后，当前批每台代理必须先按目标路由的 TTL 备齐全部素材，
+   * 引擎才会向批内任何一台下发切换命令；预热不改变代理当前生效配置。
+   */
+  preheat?: boolean;
+}
+
+/** 预热目标条目：同一素材被多条路由引用时只保留最严格（最小）的 TTL。 */
+export interface PreheatItem {
+  assetId: string;
+  ttlSeconds: number;
+}
+
+/** 代理在心跳里上报的单个预热条目实况。 */
+export interface PreheatItemReport extends PreheatItem {
+  ready: boolean;
+  fetchedAt: number | null;
+  ageMs: number | null;
+  revision: number | null;
+}
+
+/** 代理 -> 发布器 的预热进度上报（随每次心跳携带）。 */
+export interface ProxyPreheatReport {
+  /** 预热针对的目标配置版本键；与代理当前生效版本不同时预热才有意义。 */
+  configVersion: string;
+  /** 全部条目是否都已备齐、仍在 TTL 内，且已追平代理已知的失效水位。 */
+  ready: boolean;
+  /** 后台预热轮询是否正在运行。 */
+  running: boolean;
+  /** 代理本地失效水位是否已追平其已知的全部失效边界（跨条目汇总）。 */
+  watermarksAhead: boolean;
+  items: PreheatItemReport[];
+}
+
+/** 发布器持久化的单代理预热状态（发布器重启后由后续心跳重新校正）。 */
+export interface ProxyPreheatState {
+  configVersion: string;
+  ready: boolean;
+  /** 最近一次收到该代理预热上报的时间（离线闸门判定）。 */
+  updatedAt: number;
+  commandedAt?: number;
+  readyAt?: number;
+  lastReport: ProxyPreheatReport | null;
 }
 
 export type ReleaseStatus =
@@ -60,6 +104,8 @@ export interface ProxyReleaseState {
   /** 回退命令使用的配置版本（等于 baseline.configVersion）。 */
   rollbackConfigVersion: string | null;
   rollbackAppliedVersion: string | null;
+  /** 仅预热发布使用：该代理最近一次预热进度（持久化，重启后等心跳重新校正）。 */
+  preheatState: ProxyPreheatState | null;
   commandedAt?: number;
   appliedAt?: number;
   rollbackCommandedAt?: number;
@@ -128,6 +174,8 @@ export interface HeartbeatRequest {
   cache: ProxyCacheReport;
   stats: ProxyStats;
   uptimeMs: number;
+  /** 若代理正在/已完成某个预热任务，在此上报逐素材进度；无任务时为 null。 */
+  preheat: ProxyPreheatReport | null;
 }
 
 /** 发布器 -> 代理 的控制命令。幂等：代理按 configVersion 去重。 */
@@ -143,12 +191,32 @@ export type ControlCommand =
       /** 发布前基线配置（原样保留其版本标识）。 */
       config: AppliedConfig;
     }
+  | {
+      kind: 'preheat';
+      /** 预热针对的目标配置版本键（与 apply 目标一致，便于代理去重/续跑）。 */
+      configVersion: string;
+      batchIndex: number;
+      /** 去重后的预热素材清单（每素材取最严格 TTL）。 */
+      items: PreheatItem[];
+    }
   | { kind: 'none' };
 
 export interface HeartbeatResponse {
   command: ControlCommand;
   invalidations: InvalidationRecord[];
   serverTime: number;
+  /**
+   * 仅预热发布、且心跳代理正处于当前开放批次时给出：
+   * 目标配置版本 + 去重预热清单 + 每个素材当前的全局失效水位。
+   * 代理据此把“已见到但尚未落实”的失效边界也计入未就绪，杜绝旧副本越过闸门。
+   */
+  preheat?: {
+    configVersion: string;
+    batchIndex: number;
+    items: PreheatItem[];
+    /** assetId -> 发布器侧当前最新失效 epoch。 */
+    watermarks: Record<string, number>;
+  };
 }
 
 /** 发布器内存中的代理登记表（重启后由代理心跳重建）。 */
@@ -161,6 +229,7 @@ export interface ProxyRegistryEntry {
   applied: AppliedConfig | null;
   cache: ProxyCacheReport | null;
   stats: ProxyStats | null;
+  preheat: ProxyPreheatReport | null;
   uptimeMs?: number;
   online: boolean;
   /** 管理面序列化时附加：距上次心跳毫秒数。 */

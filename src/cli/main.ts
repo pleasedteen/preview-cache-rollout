@@ -18,7 +18,7 @@ function short(v: string | null | undefined, n = 22): string {
 }
 
 function printRelease(rec: ReleaseRecord): void {
-  console.log(`发布单 ${rec.id}  name=${rec.name ?? '-'}  target=${rec.targetVersion}  status=${rec.status}${rec.pauseRequested ? ' (pause-requested)' : ''}`);
+  console.log(`发布单 ${rec.id}  name=${rec.name ?? '-'}  target=${rec.targetVersion}  status=${rec.status}${rec.pauseRequested ? ' (pause-requested)' : ''}${rec.preheat ? '  preheat=on' : ''}`);
   console.log(`  创建=${new Date(rec.createdAt).toISOString()}  更新=${new Date(rec.updatedAt).toISOString()}  批次游标=${rec.currentBatch}/${rec.batches.length}`);
   rec.batches.forEach((batch, i) => {
     console.log(`  批次 ${i}: ${batch.join(', ')}${i < rec.currentBatch ? '  [已放行]' : i === rec.currentBatch && rec.status === 'running' ? '  [进行中]' : ''}`);
@@ -26,8 +26,11 @@ function printRelease(rec: ReleaseRecord): void {
   console.log('  代理实际状态:');
   for (const pid of Object.keys(rec.proxies)) {
     const p = rec.proxies[pid]!;
+    const preheat = rec.preheat
+      ? `  preheat=${p.preheatState ? (p.preheatState.ready ? 'ready' : 'warming') : '-'}`
+      : '';
     console.log(
-      `    - ${pid.padEnd(10)} phase=${p.phase.padEnd(18)} applied=${short(p.appliedConfigVersion, 30)}` +
+      `    - ${pid.padEnd(10)} phase=${p.phase.padEnd(18)} applied=${short(p.appliedConfigVersion, 30)}${preheat}` +
       `${p.rolledBackAt ? ` rolledBackAt=${new Date(p.rolledBackAt).toISOString()}` : ''}`,
     );
   }
@@ -99,9 +102,12 @@ async function cmdReleaseGet(args: Record<string, string | boolean>): Promise<vo
   printRelease(data.release);
   console.log('\n代理实时心跳:');
   for (const p of data.live) {
+    const ph = p.preheat
+      ? ` preheat=${p.preheat.ready ? 'ready' : 'warming'}/${p.preheat.items.filter((i) => i.ready).length}/${p.preheat.items.length}`
+      : '';
     console.log(
       `  - ${p.proxyId.padEnd(10)} ${p.online ? 'online ' : 'OFFLINE'} ago=${p.lastSeenAgoMs}ms ` +
-      `target=${p.applied?.targetVersion ?? '-'} cfg=${short(p.applied?.configVersion, 34)} cacheAssets=${p.cache?.entries.length ?? 0}`,
+      `target=${p.applied?.targetVersion ?? '-'} cfg=${short(p.applied?.configVersion, 34)} cacheAssets=${p.cache?.entries.length ?? 0}${ph}`,
     );
   }
 }

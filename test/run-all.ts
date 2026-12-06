@@ -3,6 +3,7 @@ import { Harness } from './harness.ts';
 import { runBatchSuite } from './suites/batch-rollout.ts';
 import { runTakeoverSuite } from './suites/takeover.ts';
 import { runInvalidationSuite } from './suites/invalidation.ts';
+import { runPreheatSuite } from './suites/preheat.ts';
 
 async function main(): Promise<void> {
   const startedAt = Date.now();
@@ -20,6 +21,7 @@ async function main(): Promise<void> {
       { name: '分批切版', fn: runBatchSuite },
       { name: '故障接手', fn: runTakeoverSuite },
       { name: '缓存失效', fn: runInvalidationSuite },
+      { name: '批次预热', fn: runPreheatSuite },
     ];
 
     for (const suite of suites) {

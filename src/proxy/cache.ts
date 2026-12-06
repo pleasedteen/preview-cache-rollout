@@ -52,6 +52,17 @@ export class CacheStore {
     return this.meta.entries[assetId] ?? null;
   }
 
+  /**
+   * 判断某素材是否存在“相对给定 TTL 仍新鲜”的缓存条目（预热闸门与心跳上报共用口径）。
+   * 注意：是否越过失效边界由 invalidationMap 的水位另行判定。
+   */
+  hasFreshEntry(assetId: string, ttlSeconds: number, now: number = Date.now()): StoredEntry | null {
+    const entry = this.meta.entries[assetId];
+    if (!entry) return null;
+    if (now - entry.fetchedAt > ttlSeconds * 1000) return null;
+    return entry;
+  }
+
   readBody(assetId: string): Buffer | null {
     const entry = this.meta.entries[assetId];
     if (!entry) return null;
