@@ -5,6 +5,7 @@ import type {
   AppliedConfig,
   HeartbeatRequest,
   HeartbeatResponse,
+  InvalidationRecord,
   ProxyStats,
   ReadRecord,
   RouteSpec,
@@ -36,6 +37,18 @@ interface AssetRead extends OriginResult {
 }
 
 const READ_RING_MAX = 300;
+
+async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) chunks.push(chunk as Buffer);
+  const raw = Buffer.concat(chunks).toString('utf8');
+  if (!raw.trim()) return {};
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('请求体不是合法 JSON');
+  }
+}
 
 /**
  * 代理运行时：
@@ -108,6 +121,15 @@ export class ProxyRuntime {
     };
   }
 
+  /** 接收发布器推送的失效边界（不等下一轮轮询，立即生效并落盘）。 */
+  async applyPushedInvalidations(records: InvalidationRecord[]): Promise<string[]> {
+    const purged = await this.cache.applyInvalidations(records);
+    if (purged.length > 0) {
+      console.log(`[proxy ${this.opts.proxyId}] 失效边界（推送）生效，清除缓存素材: ${purged.join(', ')}`);
+    }
+    return purged;
+  }
+
   getReads(limit: number): ReadRecord[] {
     return this.reads.slice(-limit).reverse();
   }
@@ -145,7 +167,7 @@ export class ProxyRuntime {
       this.lastSyncAt = Date.now();
       this.lastSyncError = null;
 
-      const purged = this.cache.applyInvalidations(resp.invalidations ?? []);
+      const purged = await this.cache.applyInvalidations(resp.invalidations ?? []);
       if (purged.length > 0) {
         console.log(`[proxy ${this.opts.proxyId}] 失效边界生效，清除缓存素材: ${purged.join(', ')}`);
       }
@@ -179,7 +201,7 @@ export class ProxyRuntime {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const pathname = url.pathname;
     if (pathname.startsWith('/__proxy/')) {
-      await this.handleAdmin(pathname, url, res);
+      await this.handleAdmin(pathname, url, req, res);
       return;
     }
 
@@ -266,6 +288,9 @@ export class ProxyRuntime {
 
   /** 缓存读取 + TTL 判定 + 回源（单飞）+ 过期降级。 */
   private async readAsset(route: RouteSpec): Promise<AssetRead> {
+    // ★ 接入时捕获失效水位：此后该请求的回源都绑定这个 epoch。
+    //   失效边界一旦推进，新请求会用更高的 epoch 另起回源，绝不共用旧回源。
+    const epoch = this.cache.invalidationWatermark(route.assetId);
     const entry = this.cache.getEntry(route.assetId);
     const ttlMs = route.ttlSeconds * 1000;
 
@@ -287,13 +312,17 @@ export class ProxyRuntime {
       }
     }
 
-    // 缺失或过期：回源。同素材并发请求合并为一次回源。
-    const key = route.assetId;
+    // 缺失或过期：回源。同素材、同一失效边界内的并发请求合并为一次回源。
+    const key = `${route.assetId}@${epoch}`;
     let job = this.inFlight.get(key);
     if (!job) {
-      job = this.fetchFromOrigin(key);
+      job = this.fetchFromOrigin(route.assetId, epoch);
       this.inFlight.set(key, job);
-      job.finally(() => this.inFlight.delete(key)).catch(() => undefined);
+      job
+        .finally(() => {
+          if (this.inFlight.get(key) === job) this.inFlight.delete(key);
+        })
+        .catch(() => undefined);
     }
 
     try {
@@ -319,7 +348,7 @@ export class ProxyRuntime {
     }
   }
 
-  private async fetchFromOrigin(assetId: string): Promise<OriginResult> {
+  private async fetchFromOrigin(assetId: string, epoch: number): Promise<OriginResult> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 15_000);
     try {
@@ -330,13 +359,14 @@ export class ProxyRuntime {
       const body = Buffer.from(await res.arrayBuffer());
       const revision = Number(res.headers.get('x-asset-revision') ?? '0') || 0;
       const contentType = res.headers.get('content-type') ?? 'application/octet-stream';
-      const stored = await this.cache.put({ assetId, revision, contentType, body });
+      // 缓存写入带 epoch 栅栏：回源期间若确认了新失效边界，结果不落盘（返回 null）。
+      const stored = await this.cache.put({ assetId, revision, contentType, body, epoch });
       return {
-        assetId: stored.assetId,
-        revision: stored.revision,
-        contentType: stored.contentType,
+        assetId: stored?.assetId ?? assetId,
+        revision: stored?.revision ?? revision,
+        contentType: stored?.contentType ?? contentType,
         body,
-        fetchedAt: stored.fetchedAt,
+        fetchedAt: stored?.fetchedAt ?? Date.now(),
       };
     } finally {
       clearTimeout(timer);
@@ -348,7 +378,7 @@ export class ProxyRuntime {
     if (this.reads.length > READ_RING_MAX) this.reads.splice(0, this.reads.length - READ_RING_MAX);
   }
 
-  private async handleAdmin(pathname: string, url: URL, res: ServerResponse): Promise<void> {
+  private async handleAdmin(pathname: string, url: URL, req: IncomingMessage, res: ServerResponse): Promise<void> {
     const json = (status: number, value: unknown): void => {
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(value, null, 2));
@@ -364,6 +394,18 @@ export class ProxyRuntime {
     if (pathname === '/__proxy/reads') {
       const limit = Math.min(Number(url.searchParams.get('limit') ?? '200') || 200, READ_RING_MAX);
       json(200, { proxyId: this.opts.proxyId, reads: this.getReads(limit) });
+      return;
+    }
+    if (pathname === '/__proxy/invalidations' && req.method === 'POST') {
+      // 发布器确认失效后立即推送：在线代理无需等待下一轮轮询即可删除旧副本。
+      const body = await readJsonBody(req);
+      const records = Array.isArray(body) ? body : (body as { invalidations?: unknown }).invalidations;
+      if (!Array.isArray(records)) {
+        json(400, { error: 'expected invalidation records array' });
+        return;
+      }
+      const purged = await this.applyPushedInvalidations(records as InvalidationRecord[]);
+      json(200, { ok: true, purged });
       return;
     }
     json(404, { error: `unknown proxy admin route: ${pathname}` });

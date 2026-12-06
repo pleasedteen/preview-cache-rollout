@@ -380,6 +380,37 @@ export class Harness {
     return r.data.invalidation;
   }
 
+  /** 确认失效并拿到发布器向在线代理推送的明细（pushed/failed/skipped）。 */
+  async invalidateWithPush(assetId: string, reason?: string): Promise<{
+    invalidation: InvalidationRecord;
+    push: { pushed: string[]; failed: Array<{ proxyId: string; error: string }>; skipped: string[] };
+  }> {
+    const r = await postJson<{
+      invalidation: InvalidationRecord;
+      push: { pushed: string[]; failed: Array<{ proxyId: string; error: string }>; skipped: string[] };
+    }>(`${this.publisherUrl}/admin/invalidations`, { assetId, reason });
+    if (r.status >= 400) throw new Error(`invalidate failed ${r.status}: ${JSON.stringify(r.data)}`);
+    return r.data;
+  }
+
+  /** 代理子进程当前监听端口（来自端口文件/服务句柄）。 */
+  proxyServicePort(id: string): number {
+    return this.services.get(`proxy-${id}`)?.port ?? 0;
+  }
+
+  /** 等待发布器登记表中该代理上报了真实监听端口（心跳已包含实际 baseUrl）。 */
+  async waitProxyRegistered(id: string, timeoutMs = 10_000): Promise<void> {
+    const port = this.proxyServicePort(id);
+    await waitFor(
+      async () => {
+        const proxies = await this.listProxies();
+        const p = proxies.find((x) => x.proxyId === id);
+        return Boolean(p && p.port === port && p.baseUrl === `http://127.0.0.1:${port}`);
+      },
+      { timeoutMs, intervalMs: 20, label: `${id} 心跳上报真实端口 ${port}` },
+    );
+  }
+
   async listInvalidations(): Promise<InvalidationRecord[]> {
     const r = await getJson<{ invalidations: InvalidationRecord[] }>(`${this.publisherUrl}/admin/invalidations`);
     return r.data.invalidations;

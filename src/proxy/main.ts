@@ -53,6 +53,9 @@ async function main(): Promise<void> {
   const actualPort = typeof address === 'object' && address ? address.port : port;
   runtime.port = actualPort;
   if (portFile) await writeJsonAtomic(portFile, { port: actualPort });
+  // 端口确定后立即再对账一次，尽早把真实 baseUrl/port 上报给发布器，
+  // 使发布器确认失效时可以立刻把边界推送到这个在线代理。
+  void runtime.syncOnce();
 
   console.log(`[proxy ${proxyId}] listening on http://127.0.0.1:${actualPort} cache=${cacheDir} poll=${pollMs}ms applyDelay=${applyDelayMs}ms`);
   console.log(`[proxy ${proxyId}] publisher=${publisherUrl} upstream=${upstreamUrl} initialConfig=${runtime.config.configVersion}`);

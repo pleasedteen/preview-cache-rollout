@@ -24,6 +24,11 @@ export interface PutEntryInput {
   contentType: string;
   body: Buffer;
   fetchedAt?: number;
+  /**
+   * 该次回源开始时的失效水位。若回源期间又确认了更新的失效边界
+   * （当前水位 > epoch），结果视为越过边界，放弃写入缓存并返回 null。
+   */
+  epoch?: number;
 }
 
 /**
@@ -37,6 +42,8 @@ export class CacheStore {
   private readonly cacheDir: string;
   private metaFile: string;
   private meta: CacheMetaFile;
+  /** 串行化磁盘写入：并发 put/失效清理由内存态的最终一致状态覆盖，避免旧快照后写。 */
+  private persistChain: Promise<void> = Promise.resolve();
 
   constructor(cacheDir: string) {
     this.cacheDir = cacheDir;
@@ -62,9 +69,19 @@ export class CacheStore {
     }
   }
 
-  async put(input: PutEntryInput): Promise<StoredEntry> {
-    const bodyFile = join('body', `${safeAssetFile(input.assetId)}.body`);
+  async put(input: PutEntryInput): Promise<StoredEntry | null> {
+    // 失效 epoch 栅栏：回源期间边界已推进 -> 此结果是“晚到旧结果”，绝不写入新缓存。
+    if (input.epoch !== undefined && this.invalidationWatermark(input.assetId) > input.epoch) {
+      return null;
+    }
+    // body 文件按唯一名字落盘：同一素材的并发/晚到写入不会互相覆盖。
+    const bodyFile = join('body', `${safeAssetFile(input.assetId)}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.body`);
     await writeBufferAtomic(join(this.cacheDir, bodyFile), input.body);
+    // 写入磁盘期间边界可能又推进了：再次检查，避免把越过边界的旧结果登记为新条目。
+    if (input.epoch !== undefined && this.invalidationWatermark(input.assetId) > input.epoch) {
+      try { rmSync(join(this.cacheDir, bodyFile), { force: true }); } catch { /* ignore */ }
+      return null;
+    }
     const entry: StoredEntry = {
       assetId: input.assetId,
       revision: input.revision,
@@ -73,16 +90,22 @@ export class CacheStore {
       size: input.body.length,
       bodyFile,
     };
+    const previous = this.meta.entries[input.assetId];
     this.meta.entries[input.assetId] = entry;
     await this.persist();
+    // 仅替换成功后清掉被替代的旧 body，避免磁盘泄漏。
+    if (previous && previous.bodyFile !== bodyFile) {
+      try { rmSync(join(this.cacheDir, previous.bodyFile), { force: true }); } catch { /* ignore */ }
+    }
     return entry;
   }
 
   /**
    * 应用发布器下发的失效记录。只推进更高的 epoch；
    * 一旦某素材出现新边界，删除其缓存条目（若存在）。返回被清除的素材 id。
+   * 返回前磁盘水位已落盘，保证重启后不会读回旧条目。
    */
-  applyInvalidations(records: InvalidationRecord[]): string[] {
+  async applyInvalidations(records: InvalidationRecord[]): Promise<string[]> {
     const purged: string[] = [];
     let changed = false;
     for (const rec of records) {
@@ -96,7 +119,7 @@ export class CacheStore {
         purged.push(rec.assetId);
       }
     }
-    if (changed) void this.persist();
+    if (changed) await this.persist();
     return purged;
   }
 
@@ -120,11 +143,11 @@ export class CacheStore {
     };
   }
 
-  /** 测试/运维用：清空全部缓存（保留失效水位）。 */
-  clearEntries(): void {
+  /** 测试/运维用：清空全部缓存（保留失效水位）。返回时磁盘已落盘。 */
+  async clearEntries(): Promise<void> {
     for (const id of Object.keys(this.meta.entries)) this.purgeEntryFiles(id);
     this.meta.entries = {};
-    void this.persist();
+    await this.persist();
   }
 
   private purgeEntryFiles(assetId: string): void {
@@ -138,7 +161,17 @@ export class CacheStore {
     }
   }
 
-  private async persist(): Promise<void> {
-    await writeJsonAtomic(this.metaFile, this.meta).catch(() => undefined);
+  /**
+   * 串行落盘并写入“落地时刻”的 meta 快照：每次任务在真正执行时才序列化，
+   * 因此并发 put/失效清理之间不会出现旧快照覆盖新快照；await 返回时已落盘。
+   */
+  private persist(): Promise<void> {
+    this.persistChain = this.persistChain
+      .catch(() => undefined)
+      .then(async () => {
+        await writeJsonAtomic(this.metaFile, this.meta);
+      })
+      .catch(() => undefined);
+    return this.persistChain;
   }
 }

@@ -126,7 +126,7 @@ async function cmdInvalidate(args: Record<string, string | boolean>): Promise<vo
   );
   if (status >= 400) throw new Error(JSON.stringify(data));
   console.log(`失效边界已确认: asset=${data.invalidation.assetId} epoch=${data.invalidation.epoch} seq=${data.invalidation.seq} at=${new Date(data.invalidation.confirmedAt).toISOString()}`);
-  console.log('代理下次对账（或重启首同步）后将清除该素材旧缓存，之后的请求一律回源到边界之后的结果。');
+  console.log('在线代理已在此次确认返回前收到推送并清除该素材旧缓存；停机代理将在重启后的首次同步中追平边界。之后的请求一律回源到边界之后的结果。');
 }
 
 async function cmdInvalidations(args: Record<string, string | boolean>): Promise<void> {
